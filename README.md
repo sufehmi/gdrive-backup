@@ -1,38 +1,80 @@
 # gDrive-Backup
 
-Backup folder lokal ke **Google Drive** secara **incremental**, berbasis **Rust + Tauri**,
-berjalan di **Windows / macOS / Linux**.
+Incremental backup of local folders to **Google Drive**, built with **Rust + Tauri**,
+running on **Windows / macOS / Linux**.
 
-Status repo saat ini: **spesifikasi + helper auto-update**. Kode aplikasi
-(`src-tauri/`, `ui/`) dibangun mengikuti **[PROMPT.md](PROMPT.md)**.
+Repository status: **specification + auto-update helpers + application source**. The build
+specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
 
-## Isi repo
+## Contents
 
-| Berkas | Keterangan |
+| Path | Description |
 |---|---|
-| `PROMPT.md` | Prompt/spesifikasi lengkap untuk membangun aplikasi (pakai ini sebagai prompt untuk coding agent) |
-| `auto-update.txt` | Manifest versi terbaru; baris pertama = semver terbaru |
-| `scripts/auto-update.sh` | Helper auto-update (Linux/macOS) |
-| `scripts/auto-update.ps1` | Helper auto-update (Windows/PowerShell) |
-| `scripts/release.sh` | Build + paket asset + `checksums.txt` untuk GitHub Release |
+| `PROMPT.md` | Full build specification (also usable as a prompt for a coding agent) |
+| `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, Drive client, scheduler, updater |
+| `src-tauri/` | Tauri application shell: commands, events, keyring-backed secrets, menus |
+| `ui/` | Static frontend (HTML/CSS/JS, **no bundler / no Node**) |
+| `auto-update.txt` | Latest-version manifest; first non-comment line = latest semver |
+| `scripts/auto-update.sh` | Auto-update helper (Linux/macOS) |
+| `scripts/auto-update.ps1` | Auto-update helper (Windows/PowerShell) |
+| `scripts/release.sh` | Build + package assets + `checksums.txt` for a GitHub Release |
+| `.github/workflows/ci.yml` | Core tests, clippy, shellcheck and cross-platform Tauri builds (Linux/macOS/Windows) |
+| `.github/workflows/release.yml` | Tag-triggered release build: bundles, `checksums.txt`, GitHub Release assets |
+
+## Features
+
+- **Browser-based Google sign-in** — OAuth2 Authorization Code + PKCE against a local
+  loopback callback; the system browser is used, never an embedded webview.
+- **Secure token storage** — OS keychain (Windows Credential Manager / macOS Keychain /
+  Linux Secret Service) via the `keyring` crate, with an encrypted-file fallback.
+- **Configurable backup scope** — multiple source folders or "everything" in a chosen
+  root, with exclude globs, symlink policy and a max file size.
+- **Configurable destination** — a Google Drive folder owned by the app
+  (default `/gDrive-Backup/<hostname>`).
+- **Configurable schedule** — manual / hourly / daily / weekly, plus "run on start";
+  settings are persisted and re-read on every execution (including headless runs).
+- **Incremental backup** — two-tier change detection (size+mtime fast path, SHA-256/MD5
+  confirmation), per-file state file, resumable uploads with exponential backoff.
+- **Live progress** — the main window shows the file being uploaded, bytes transferred,
+  throughput, ETA and overall counters, emitted from Rust over Tauri events.
+- **Self-update** — a **Check for updates** button in **Settings**; the latest version is
+  read from `auto-update.txt` in this repository, and a helper script performs the
+  download, SHA-256 verification, atomic install and restart.
+
+## Google Drive access policy (mandatory)
+
+- **Read-only with respect to the Drive content that already exists.** The only write
+  operation allowed is creating a **new** backup file/folder inside the app's own
+  destination folder.
+- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.file`.
+  The full `drive` scope and every other read/write scope are prohibited, and a token
+  carrying any extra scope is rejected at login.
+- No `files.delete`, no `permissions.delete`, no `trashed=true`. A file deleted locally is
+  **never** mirrored as a deletion on Drive.
+- Existing user files are never overwritten: the client contains **no** `files.update`,
+  `PATCH` or `DELETE` call at all. A file that changed locally is uploaded as a **new**
+  Drive file with the same name, and the new id is recorded in the app's state file.
+- Verification against a real Google account uses a **read-only token**; write tests run
+  against a mock Drive server.
 
 ## Auto-update
 
-Versi terbaru dibaca dari:
+The latest version is read from:
 
 ```
 https://raw.githubusercontent.com/sufehmi/gdrive-backup/master/auto-update.txt
 ```
 
-(fallback ke branch `main` bila `master` tidak ada).
+(falls back to the `main` branch when `master` is unavailable).
 
-Cek saja:
+Check only:
 
 ```bash
 scripts/auto-update.sh --check --current-version 1.0.0
 ```
 
-Keluarannya berformat `KEY=VALUE` per baris (identik dengan versi Windows):
+Output is one `KEY=VALUE` per line — identical to the Windows helper, so a single parser
+covers both platforms:
 
 ```
 status=update_available
@@ -41,24 +83,24 @@ current_version=1.0.0
 update_available=true
 asset_url=https://github.com/sufehmi/gdrive-backup/releases/download/v1.1.0/gdrive-backup-linux-x86_64.tar.gz
 sha256=
-message=versi 1.1.0 tersedia
+message=version 1.1.0 available
 ```
 
-Exit code: `0` sukses / up-to-date, `10` update tersedia (mode `--check`), `1` error.
+Exit codes: `0` success / up-to-date, `10` update available (check mode), `1` error.
 
-Pasang versi baru:
+Install a new version:
 
 ```bash
 scripts/auto-update.sh --apply \
   --current-version 1.0.0 \
   --install-dir /usr/local/bin \
-  --wait-pid <PID-aplikasi> \
+  --wait-pid <APP_PID> \
   --restart /usr/local/bin/gdrive-backup
 ```
 
-Binary lama dibackup sebagai `.bak` sebelum diganti.
+The previous binary is kept as `.bak` before being replaced.
 
-### Konvensi nama asset rilis
+### Release asset naming
 
 ```
 gdrive-backup-linux-x86_64.tar.gz
@@ -66,27 +108,21 @@ gdrive-backup-linux-aarch64.tar.gz
 gdrive-backup-macos-x86_64.tar.gz
 gdrive-backup-macos-aarch64.tar.gz
 gdrive-backup-windows-x86_64.zip
-checksums.txt      # baris: <SHA256>  <nama-file>
+checksums.txt      # lines: <SHA256>  <file-name>
 ```
-
-## Batasan akses Google Drive (aturan mutlak)
-
-- **Read-only terhadap isi Drive yang sudah ada.** Satu-satunya operasi tulis adalah
-  membuat file/folder backup **baru** di dalam folder tujuan milik aplikasi.
-- Scope OAuth hanya satu: `https://www.googleapis.com/auth/drive.file`. Scope `drive`
-  (full) dan scope baca-tulis lain tidak dipakai.
-- Tidak ada `files.delete`, `permissions.delete`, maupun `trashed=true`; file lokal yang
-  dihapus **tidak** dipantulkan ke Drive.
-- Verifikasi/QA terhadap akun Google sungguhan hanya dengan token read-only; uji tulis
-  dilakukan pada mock server Drive.
 
 ## Build
 
 ```bash
-cargo build --release
-scripts/release.sh            # build + paket ke dist/
+# headless core (no GUI dependencies)
+cargo test -p gdrive-core
+
+# full desktop application (requires the Tauri system dependencies for your OS)
+cargo tauri build
+scripts/release.sh            # build + package into dist/
 ```
 
-## Lisensi
+## License
 
-MIT
+**GNU General Public License version 3 (GPLv3).** See the [LICENSE](LICENSE) file for the
+full text.
