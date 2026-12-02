@@ -1,0 +1,11 @@
+# gDrive-Backup - manifest versi terbaru
+#
+# Format: baris pertama yang bukan komentar = versi terbaru (semver).
+# Baris berikutnya opsional (key=value) dan diabaikan oleh updater.
+#
+# Contoh isi minimal:
+#   1.0.0
+#
+version=1.0.0
+released_at=2026-12-02
+notes=Prompt + helper auto-update untuk aplikasi gDrive-Backup (Rust + Tauri)

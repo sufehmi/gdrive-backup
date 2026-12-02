@@ -1,0 +1,23 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Tauri
+/src-tauri/target
+/src-tauri/gen
+
+# Node (frontend Tauri opsional — repo ini tidak mewajibkan npm)
+node_modules/
+/dist
+/ui/dist
+
+# Rahasia / kredensial lokal
+*.token
+*credentials*.json
+.env
+.env.*
+secrets.toml
+
+# OS
+.DS_Store
+Thumbs.db
