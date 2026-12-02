@@ -8,4 +8,4 @@
 #
 version=1.0.0
 released_at=2026-12-02
-notes=Prompt + helper auto-update untuk aplikasi gDrive-Backup (Rust + Tauri)
+notes=Prompt spesifikasi + helper auto-update (sh/ps1) + release script untuk gDrive-Backup (Rust + Tauri); akses Google Drive read-only (scope drive.file saja)

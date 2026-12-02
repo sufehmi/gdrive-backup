@@ -13,6 +13,9 @@ Google Drive secara **incremental**, lintas-platform **Windows / macOS / Linux**
 - **Alur utama**: otentikasi Google lewat **browser sistem** → token disimpan **aman**
   (OS keychain) → pengguna memilih folder sumber (bisa banyak / "semua") + folder tujuan
   di Drive → atur jadwal → aplikasi melakukan **incremental backup otomatis**.
+- **Akses Drive = read-only terhadap isi Drive yang sudah ada.** Scope hanya
+  `drive.file`, tanpa penghapusan dan tanpa menimpa file milik pengguna; satu-satunya tulis
+  adalah membuat file backup baru di folder tujuan milik aplikasi (detail: §1.2, §6).
 - **UI**: window utama menampilkan **progress backup** (real-time) + daftar job/riwayat.
 - **Update**: tombol **Check for Updates** di menu **Settings** + auto-update diri sendiri,
   versi terbaru dibaca dari `auto-update.txt` di repo GitHub.
@@ -25,15 +28,37 @@ Google Drive secara **incremental**, lintas-platform **Windows / macOS / Linux**
 - Redirect ke **loopback** `http://127.0.0.1:<port-acak>/oauth2/callback`; aplikasi
   menjalankan server HTTP sementara yang menangkap `code` lalu menukarnya dengan token.
   Server di-shutdown otomatis setelah callback diterima atau timeout (default 5 menit).
-- Scope minimal: `https://www.googleapis.com/auth/drive.file` (file yang dibuat aplikasi).
-  Sediakan opsi `drive` (full) bila pengguna memilih "backup ke folder Drive yang sudah ada".
+- **Scope HANYA satu**: `https://www.googleapis.com/auth/drive.file`
+  (aplikasi hanya bisa menyentuh file/folder yang ia buat sendiri).
+  **Scope `drive` (full), `drive.metadata`, dan scope baca-tulis lain DILARANG.**
+  Lihat §1.2 untuk alasan dan batasannya.
 - Client ID/Secret diisi lewat Settings (OAuth client tipe **Desktop** dari Google Cloud
   Console), bukan hardcoded rahasia. Client ID boleh disimpan di config biasa; **client
-  secret & token masuk ke penyimpanan aman** (lihat 1.2).
+  secret & token masuk ke penyimpanan aman** (lihat 1.3).
 - Token **refresh otomatis** ketika expired; UI harus menampilkan status login
   (terhubung/expired/perlu login ulang) dan tombol **Sign out** (hapus token + revoke).
+- **Verifikasi scope setelah login**: baca `scope` dari response token dan **tolak bila
+  berisi scope di luar `drive.file`** (tampilkan pesan error, jangan lanjut).
 
-### 1.2 Penyimpanan token yang aman
+### 1.2 Batasan akses Drive (least privilege, WAJIB)
+
+- **Tidak ada penghapusan.** Aplikasi tidak pernah memanggil `files.delete`,
+  `files.update` dengan `trashed=true`, `files.trash`, maupun `permissions.delete`.
+  File lokal yang dihapus **tidak pernah** dipantulkan ke Drive — tidak ada opsi
+  "mirror deletions" sama sekali.
+- **Tidak menimpa milik orang lain.** `files.update` hanya boleh untuk `drive_file_id`
+  yang tercatat di `state.json` (artinya file itu memang dibuat aplikasi). Untuk
+  file id yang tidak dikenal → **skip + warning**, bukan update.
+- **Tulis hanya di dalam folder tujuan.** Semua `files.create` wajib membawa
+  `parents=[<id folder di bawah folder tujuan>]`; membuat folder/file di root Drive
+  di luar folder tujuan dilarang.
+- **Tidak mengubah sharing/permission** dan tidak memindahkan (`addParents/removeParents`)
+  file yang sudah ada.
+- Semua bacaan Drive (list folder, `md5Checksum`, metadata) memang **read-only**;
+  satu-satunya operasi tulis adalah membuat/mengunggah **versi baru** file backup
+  di dalam folder tujuan milik aplikasi.
+
+### 1.3 Penyimpanan token yang aman
 - Gunakan keychain OS via crate **`keyring`**:
   - Windows: Credential Manager.
   - macOS: Keychain.
@@ -44,7 +69,7 @@ Google Drive secara **incremental**, lintas-platform **Windows / macOS / Linux**
   menulis token plaintext ke disk**, dan jangan log token ke file/console.
 - Izin file fallback harus `0600` (Unix).
 
-### 1.3 Pengaturan backup
+### 1.4 Pengaturan backup
 Semua setting disimpan ke **file konfigurasi terstruktur** (JSON/TOML) di direktori data
 aplikasi, dan **dibaca ulang setiap kali eksekusi** (termasuk saat job terjadwal berjalan
 tanpa UI). Setting minimal:
@@ -53,7 +78,7 @@ tanpa UI). Setting minimal:
 # contoh: config.toml (lokasi: ~/.config/gdrive-backup/ atau ekuivalen OS)
 [google]
 client_id = "..."                 # rahasia (secret/token) ada di keychain
-scopes = ["https://www.googleapis.com/auth/drive.file"]
+scopes = ["https://www.googleapis.com/auth/drive.file"]  # SATU-SATUNYA scope; tidak bisa ditambah
 
 [backup]
 destination_folder_id = "1abc..."  # folder tujuan di Google Drive
@@ -84,8 +109,12 @@ log_level = "info"
   (mis. home directory) dengan daftar exclude default yang aman.
 - Validasi saat menyimpan: folder sumber harus ada & readable; folder tujuan harus valid di
   Drive; jadwal harus konsisten; tampilkan error yang jelas di UI.
+- Karena scope hanya `drive.file`, aplikasi **tidak bisa** melihat folder/file Drive yang
+  dibuat aplikasi lain. Konsekuensi desain: folder tujuan dibuat oleh aplikasi sendiri
+  (default `/gDrive-Backup/<nama-komputer>`), dan pemilih folder tujuan hanya menampilkan
+  folder yang memang terlihat oleh aplikasi.
 
-### 1.4 Incremental backup
+### 1.5 Incremental backup
 - **Definisi**: hanya file **baru atau berubah** yang diunggah pada run berikutnya.
 - **Deteksi perubahan** dua lapis:
   1. *Fast path*: `size` + `mtime` berubah → kandidat upload.
@@ -98,13 +127,14 @@ log_level = "info"
   aman dari koneksi putus; retry dengan **exponential backoff** (mis. 1s,2s,4s,8s, maks 5x).
 - Struktur folder lokal **direplikasi** di bawah folder tujuan Drive
   (`<dest>/<source-root>/<relative-path>`).
-- File yang dihapus lokal **tidak otomatis dihapus** di Drive; sediakan opsi terpisah
-  **"Mirror deletions"** (default **OFF**, dengan konfirmasi eksplisit di UI).
+- File yang dihapus lokal **tidak pernah dihapus di Drive** — **tidak ada** opsi
+  "mirror deletions". Riwayat hanya mencatat "file hilang dari sumber", tanpa aksi apa pun
+  ke Drive (lihat §1.2).
 - Batasi paralelisme upload (default 2–4) dan **rate limit**; hormati `429`/`5xx`
   dengan `Retry-After` bila ada.
 - Jika ada **dua job berjalan bersamaan**, gunakan lock file agar tidak double-upload.
 
-### 1.5 Penjadwalan
+### 1.6 Penjadwalan
 - Scheduler di proses utama: hitung waktu run berikutnya dari `schedule`, jalankan job,
   simpan `last_run`, `next_run`, `last_status`, `last_error`.
 - Mode headless: binary menerima `gdrive-backup run --once` untuk dipanggil oleh
@@ -112,7 +142,7 @@ log_level = "info"
 - Setelah run selesai (sukses/gagal), tulis entri ke **riwayat** dan tampilkan notifikasi
   ringkas bila window sedang terbuka.
 
-### 1.6 UI & progress (window utama)
+### 1.7 UI & progress (window utama)
 - **Progress real-time** di window utama lewat event Tauri (`emit`) dari Rust:
   - Nama file yang sedang diproses, ukuran, **byte terkirim/total**, kecepatan (MB/s), ETA.
   - Progress **total**: `files_done/files_total`, `bytes_done/bytes_total`, %.
@@ -122,7 +152,7 @@ log_level = "info"
 - Tabel riwayat: waktu mulai/selesai, jumlah file, total byte, hasil, pesan error.
 - Menu **Settings**: Google account, sumber/tujuan, jadwal, exclude, **Updates**, About.
 
-### 1.7 Auto-update
+### 1.8 Auto-update
 - Di **Settings → Updates** ada tombol **Check for updates**, dan opsi
   **Automatically install updates**.
 - Versi terbaru dibaca dari:
@@ -222,6 +252,11 @@ gdrive-backup/
   dan retry, jangan tulis ke state sebagai sukses.
 - Setiap response Drive harus dicek statusnya; error `403 insufficientPermissions` atau
   `401` harus memicu status **perlu login ulang**, bukan retry tak berujung.
+- **Endpoint yang DILARANG dipanggil** (harus tidak ada satupun referensinya di kode):
+  `files.delete`, `files.update(trashed=true)`, `permissions.delete`, `files.copy` ke
+  luar folder tujuan, dan semua pemanggilan dengan scope di luar `drive.file`.
+- Bila ada kebutuhan membaca metadata Drive (mis. memilih folder tujuan), gunakan
+  `files.list`/`files.get` **read-only** dengan `fields` yang minimal.
 
 ## 5. Kriteria penerimaan (Definition of Done)
 
@@ -243,11 +278,22 @@ gdrive-backup/
    `--apply --dry-run` menampilkan rencana tanpa mengubah binary.
 8. Semua error jaringan/Drive menghasilkan pesan yang bisa dibaca manusia + entri riwayat,
    bukan panic.
+9. **Scope OAuth terverifikasi**: token yang diterima hanya membawa `drive.file`; bila ada
+   scope lain, login ditolak dengan pesan error.
+10. **Tidak ada operasi destruktif**: grep terhadap kode sumber menemukan **0** pemanggilan
+    `files.delete`, `permissions.delete`, dan `trashed=true`; uji menghapus file lokal lalu
+    menjalankan backup → file di Drive **tetap ada**.
 
-## 6. Batasan
+## 6. Batasan (aturan mutlak)
 
+- **Akses ke Google Drive bersifat read-only terhadap isi Drive yang sudah ada.**
+  Satu-satunya operasi tulis yang diizinkan adalah membuat file/folder backup **baru**
+  di dalam folder tujuan milik aplikasi (scope `drive.file`). Tidak ada scope penuh,
+  tidak ada penghapusan, tidak ada penimpaan file milik pengguna (lihat §1.2).
+- **Verifikasi/QA terhadap akun Google sungguhan hanya dengan token read-only.**
+  Jangan menjalankan uji yang mengunggah/mengubah/menghapus data Drive pengguna; uji
+  tulis dilakukan pada mock server Drive, bukan pada akun nyata.
 - Jangan menaruh rahasia (client secret, token) di repo maupun di log.
 - Jangan menambahkan telemetri/analytics.
-- Jangan menghapus file di Drive tanpa opsi eksplisit **Mirror deletions**.
 - Dependensi Rust pilih yang aktif dirawat; hindari crate yang mewajibkan Node/bundler.
 - UI boleh sederhana, tapi progress & status harus jelas dan tidak memblokir thread UI.

@@ -69,6 +69,17 @@ gdrive-backup-windows-x86_64.zip
 checksums.txt      # baris: <SHA256>  <nama-file>
 ```
 
+## Batasan akses Google Drive (aturan mutlak)
+
+- **Read-only terhadap isi Drive yang sudah ada.** Satu-satunya operasi tulis adalah
+  membuat file/folder backup **baru** di dalam folder tujuan milik aplikasi.
+- Scope OAuth hanya satu: `https://www.googleapis.com/auth/drive.file`. Scope `drive`
+  (full) dan scope baca-tulis lain tidak dipakai.
+- Tidak ada `files.delete`, `permissions.delete`, maupun `trashed=true`; file lokal yang
+  dihapus **tidak** dipantulkan ke Drive.
+- Verifikasi/QA terhadap akun Google sungguhan hanya dengan token read-only; uji tulis
+  dilakukan pada mock server Drive.
+
 ## Build
 
 ```bash
