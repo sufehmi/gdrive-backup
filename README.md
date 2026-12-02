@@ -1,7 +1,11 @@
 # gDrive-Backup
 
-Incremental backup of local folders to **Google Drive**, built with **Rust + Tauri**,
-running on **Windows / macOS / Linux**.
+One-way, incremental backup of **Google Drive to a local folder**, built with
+**Rust + Tauri**, running on **Windows / macOS / Linux**.
+
+Google Drive is the **source**; a folder on your disk is the **destination**. Data only
+ever travels *down* (Drive → local). The app never uploads, renames, moves or deletes
+anything on Drive.
 
 Repository status: **specification + auto-update helpers + application source**. The build
 specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
@@ -11,7 +15,7 @@ specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
 | Path | Description |
 |---|---|
 | `PROMPT.md` | Full build specification (also usable as a prompt for a coding agent) |
-| `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, Drive client, scheduler, updater |
+| `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, read-only Drive client, downloader, scheduler, updater |
 | `src-tauri/` | Tauri application shell: commands, events, keyring-backed secrets, menus |
 | `ui/` | Static frontend (HTML/CSS/JS, **no bundler / no Node**) |
 | `auto-update.txt` | Latest-version manifest; first non-comment line = latest semver |
@@ -27,15 +31,19 @@ specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
   loopback callback; the system browser is used, never an embedded webview.
 - **Secure token storage** — OS keychain (Windows Credential Manager / macOS Keychain /
   Linux Secret Service) via the `keyring` crate, with an encrypted-file fallback.
-- **Configurable backup scope** — multiple source folders or "everything" in a chosen
-  root, with exclude globs, symlink policy and a max file size.
-- **Configurable destination** — a Google Drive folder owned by the app
-  (default `/gDrive-Backup/<hostname>`).
+- **Configurable source** — all of "My Drive", or one Drive folder (by id) including its
+  sub-folders. Shared-with-you items and shortcuts are handled explicitly (see PROMPT.md).
+- **Configurable destination** — a local folder chosen with the native folder picker; the
+  Drive directory tree is replicated underneath it.
 - **Configurable schedule** — manual / hourly / daily / weekly, plus "run on start";
   settings are persisted and re-read on every execution (including headless runs).
-- **Incremental backup** — two-tier change detection (size+mtime fast path, SHA-256/MD5
-  confirmation), per-file state file, resumable uploads with exponential backoff.
-- **Live progress** — the main window shows the file being uploaded, bytes transferred,
+- **Incremental backup** — each run lists the remote tree and compares it with the local
+  state file; only files that are **new on Drive or changed on Drive** are downloaded.
+  Resumable downloads (HTTP `Range`, `.part` files) with exponential backoff.
+- **Google Workspace documents** — Docs / Sheets / Slides / Drawings are exported with
+  `files.export` into a configurable, documented set of local formats (default `.docx`,
+  `.xlsx`, `.pptx`, `.png`), or skipped entirely.
+- **Live progress** — the main window shows the file being downloaded, bytes transferred,
   throughput, ETA and overall counters, emitted from Rust over Tauri events.
 - **Self-update** — a **Check for updates** button in **Settings**; the latest version is
   read from `auto-update.txt` in this repository, and a helper script performs the
@@ -43,19 +51,20 @@ specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
 
 ## Google Drive access policy (mandatory)
 
-- **Read-only with respect to the Drive content that already exists.** The only write
-  operation allowed is creating a **new** backup file/folder inside the app's own
-  destination folder.
-- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.file`.
-  The full `drive` scope and every other read/write scope are prohibited, and a token
-  carrying any extra scope is rejected at login.
-- No `files.delete`, no `permissions.delete`, no `trashed=true`. A file deleted locally is
-  **never** mirrored as a deletion on Drive.
-- Existing user files are never overwritten: the client contains **no** `files.update`,
-  `PATCH` or `DELETE` call at all. A file that changed locally is uploaded as a **new**
-  Drive file with the same name, and the new id is recorded in the app's state file.
-- Verification against a real Google account uses a **read-only token**; write tests run
-  against a mock Drive server.
+- **Strictly read-only on Google Drive.** Google Drive is the backup *source* and is never
+  modified. The only filesystem the application writes to is the local destination folder.
+- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.readonly`.
+  The full `drive` scope, `drive.file` and every other write-capable scope are prohibited;
+  a token carrying any extra scope is rejected at login.
+- The Drive client contains **no write methods at all** — no `files.create`, no
+  `files.update`, no `files.delete`, no `files.copy`, no permission changes, and no
+  `POST` / `PUT` / `PATCH` / `DELETE` request against the Drive API. The only Drive calls
+  are read-only `GET`s: `files.list`, `files.get`, `files.get?alt=media` and
+  `files.export`.
+- A file that disappears from Drive is **never** deleted locally; the run history records
+  "no longer on Drive — local copy kept" and nothing is removed.
+- Verification against a real Google account uses a read-only token; download tests run
+  against a mock Drive server, so no real user data is ever touched by the test-suite.
 
 ## Auto-update
 
