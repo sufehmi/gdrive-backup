@@ -52,7 +52,6 @@ WAIT_PID="${GDB_WAIT_PID:-}"
 CHECK_ONLY=0
 DRY_RUN=0
 ASSET_NAME=""
-EXIT_CODE=0
 MESSAGE=""
 
 log()  { printf '[auto-update] %s\n' "$*" >&2; }
@@ -292,6 +291,7 @@ fi
 
 log "mengunduh ${ASSET_URL}"
 TMPDIR_="$(mktemp -d)"
+# shellcheck disable=SC2317  # invoked indirectly through the EXIT trap
 cleanup() { rm -rf "$TMPDIR_"; }
 trap cleanup EXIT
 

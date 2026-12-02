@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gDrive-Backup</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">▲</span>
+      <div>
+        <h1>gDrive-Backup</h1>
+        <p class="subtitle" id="account-state">Checking account…</p>
+      </div>
+    </div>
+    <nav class="tabs">
+      <button class="tab active" data-tab="backup">Backup</button>
+      <button class="tab" data-tab="history">History</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ---------------------------------------------------------- backup -->
+    <section class="panel active" id="tab-backup">
+      <div class="card">
+        <div class="row">
+          <button class="primary" id="btn-start">Start backup now</button>
+          <button class="ghost" id="btn-pause" disabled>Pause</button>
+          <button class="ghost" id="btn-cancel" disabled>Cancel</button>
+          <button class="ghost" id="btn-open-dest">Open destination</button>
+          <span class="spacer"></span>
+          <span class="pill" id="status-pill">Idle</span>
+        </div>
+
+        <div class="progress-block">
+          <div class="progress-head">
+            <span id="current-file">No backup running</span>
+            <span id="percent">0%</span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
+          <div class="progress-meta">
+            <span id="files-counter">0 / 0 files</span>
+            <span id="bytes-counter">0 B / 0 B</span>
+            <span id="speed">—</span>
+            <span id="eta">ETA —</span>
+          </div>
+        </div>
+
+        <p class="message" id="message"></p>
+      </div>
+
+      <div class="card">
+        <h2>Sources</h2>
+        <ul id="source-list" class="plain-list"></ul>
+        <h2>Destination</h2>
+        <p class="muted" id="destination">—</p>
+        <h2>Schedule</h2>
+        <p class="muted" id="schedule">—</p>
+      </div>
+    </section>
+
+    <!-- --------------------------------------------------------- history -->
+    <section class="panel" id="tab-history">
+      <div class="card">
+        <h2>Backup history</h2>
+        <table class="table" id="history-table">
+          <thead>
+            <tr><th>Started</th><th>Finished</th><th>Files</th><th>Size</th><th>Result</th><th>Message</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p class="muted" id="history-empty">No backup has run yet.</p>
+      </div>
+    </section>
+
+    <!-- -------------------------------------------------------- settings -->
+    <section class="panel" id="tab-settings">
+      <div class="card">
+        <h2>Google account</h2>
+        <label>OAuth client ID (Desktop app)</label>
+        <input type="text" id="client-id" placeholder="xxxx.apps.googleusercontent.com" />
+        <label>OAuth client secret (stored in the OS keychain)</label>
+        <input type="password" id="client-secret" placeholder="stored in keychain" />
+        <div class="row">
+          <button class="primary" id="btn-signin">Sign in with Google</button>
+          <button class="ghost" id="btn-signout">Sign out</button>
+        </div>
+        <p class="muted small">
+          Scope: <code>drive.file</code> only. The app can read nothing it did not create and
+          never deletes anything on Drive.
+        </p>
+      </div>
+
+      <div class="card">
+        <h2>Backup scope</h2>
+        <label class="inline"><input type="checkbox" id="include-all" /> Back up everything inside the selected root folders (ignore the default excludes)</label>
+        <div id="sources-editor"></div>
+        <div class="row">
+          <button class="ghost" id="btn-add-source">Add folder…</button>
+          <button class="ghost" id="btn-remove-source">Remove last</button>
+        </div>
+        <label>Destination folder (inside your Drive)</label>
+        <input type="text" id="dest-path" placeholder="/gDrive-Backup/my-laptop" />
+        <label>Exclude patterns (one per line, e.g. <code>.git/</code>)</label>
+        <textarea id="exclude-globs" rows="4"></textarea>
+        <label class="inline"><input type="checkbox" id="follow-symlinks" /> Follow symbolic links</label>
+        <label>Maximum file size (MB, 0 = unlimited)</label>
+        <input type="number" id="max-size" min="0" />
+        <label>Parallel uploads (1–8)</label>
+        <input type="number" id="concurrency" min="1" max="8" />
+        <label>Minimum delay between uploads (ms, rate limit)</label>
+        <input type="number" id="min-interval" min="0" />
+      </div>
+
+      <div class="card">
+        <h2>Schedule</h2>
+        <label class="inline"><input type="checkbox" id="sched-enabled" /> Run automatically</label>
+        <label>Frequency</label>
+        <select id="sched-frequency">
+          <option value="manual">Manual only</option>
+          <option value="hourly">Hourly</option>
+          <option value="daily">Daily</option>
+          <option value="weekly">Weekly</option>
+        </select>
+        <label>Time (HH:MM, local)</label>
+        <input type="time" id="sched-at" value="02:00" />
+        <label>Weekday (weekly only)</label>
+        <select id="sched-weekday">
+          <option value="sunday">Sunday</option><option value="monday">Monday</option>
+          <option value="tuesday">Tuesday</option><option value="wednesday">Wednesday</option>
+          <option value="thursday">Thursday</option><option value="friday">Friday</option>
+          <option value="saturday">Saturday</option>
+        </select>
+        <label class="inline"><input type="checkbox" id="sched-on-start" /> Run when the app starts</label>
+      </div>
+
+      <div class="card">
+        <h2>Updates</h2>
+        <p class="muted">Installed version: <span id="app-version">—</span></p>
+        <label class="inline"><input type="checkbox" id="auto-update" /> Automatically install updates when a newer version is available</label>
+        <div class="row">
+          <button class="primary" id="btn-check-update">Check for updates</button>
+          <button class="ghost" id="btn-apply-update" disabled>Install update</button>
+        </div>
+        <p class="message" id="update-message"></p>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <button class="primary" id="btn-save">Save settings</button>
+          <span class="spacer"></span>
+          <span class="muted" id="save-state"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,681 @@
+//! Tauri application shell for gDrive-Backup.
+//!
+//! All heavy lifting lives in `gdrive-core`; this crate only wires the UI to it.
+
+pub mod secrets;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gdrive_core::auth::{self, TokenSet};
+use gdrive_core::backup::{self, ProgressEvent, RunReport};
+use gdrive_core::config::Config;
+use gdrive_core::drive::DriveClient;
+use gdrive_core::scheduler;
+use gdrive_core::state::StateStore;
+use gdrive_core::updater::{self, Updater};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+
+const REPO: &str = "sufehmi/gdrive-backup";
+
+/// History entry shown in the main window (and persisted to disk).
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub started_at: String,
+    pub finished_at: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub status: String,
+    pub message: String,
+}
+
+impl From<&RunReport> for HistoryEntry {
+    fn from(r: &RunReport) -> Self {
+        Self {
+            started_at: r.started_at.clone(),
+            finished_at: r.finished_at.clone(),
+            files: r.files_uploaded,
+            bytes: r.bytes_uploaded,
+            status: r.status.clone(),
+            message: if r.errors.is_empty() {
+                format!(
+                    "{} file(s) uploaded, {} unchanged, {} missing locally",
+                    r.files_uploaded, r.files_unchanged, r.files_missing_locally
+                )
+            } else {
+                r.errors.join("; ")
+            },
+        }
+    }
+}
+
+pub struct AppState {
+    pub runtime: tokio::runtime::Runtime,
+    pub http: reqwest::Client,
+    pub config_path: PathBuf,
+    pub progress: Arc<Mutex<ProgressEvent>>,
+    pub cancel: Arc<AtomicBool>,
+    pub pause: Arc<AtomicBool>,
+    pub running: Arc<AtomicBool>,
+    pub history: Arc<Mutex<Vec<HistoryEntry>>>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .expect("http client"),
+            config_path: Config::default_path(),
+            progress: Arc::new(Mutex::new(ProgressEvent::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(false)),
+            history: Arc::new(Mutex::new(load_history())),
+        }
+    }
+}
+
+// --------------------------------------------------------------------- config
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> Result<Config, String> {
+    Config::load(&state.config_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_config(config: Config, state: State<'_, AppState>) -> Result<(), String> {
+    // Tokens and the client secret live in the keychain, never in this file.
+    config.save(&state.config_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn validate_sources(paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut invalid = Vec::new();
+    for p in paths {
+        if !PathBuf::from(&p).is_dir() {
+            invalid.push(p);
+        }
+    }
+    Ok(invalid)
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    // The blocking dialog call must not run on the main thread (it would
+    // deadlock the dialog), so it is moved to the blocking thread pool.
+    let result = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result.map(|p| p.to_string()))
+}
+
+#[tauri::command]
+fn set_client_secret(secret: String) -> Result<(), String> {
+    // The client secret goes to the OS keychain, never into config.toml.
+    secrets::store_client_secret(secret.trim()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn schedule_description(config: Config) -> Result<String, String> {
+    Ok(scheduler::describe(&config.schedule))
+}
+
+#[tauri::command]
+fn next_run_info(config: Config) -> Result<Option<String>, String> {
+    Ok(scheduler::next_run(&config.schedule, chrono::Local::now()).map(|n| n.at.to_rfc3339()))
+}
+
+// ----------------------------------------------------------------------- auth
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthStatus {
+    pub signed_in: bool,
+    pub email: Option<String>,
+    pub scope: String,
+    pub needs_reauth: bool,
+}
+
+#[tauri::command]
+fn auth_status() -> Result<AuthStatus, String> {
+    match secrets::load_tokens().map_err(|e| e.to_string())? {
+        Some(json) => {
+            let tokens: TokenSet = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let expired = tokens.is_expired(auth::now_unix());
+            Ok(AuthStatus {
+                signed_in: true,
+                email: None,
+                scope: tokens.scope,
+                needs_reauth: expired && tokens.refresh_token.is_none(),
+            })
+        }
+        None => Ok(AuthStatus {
+            signed_in: false,
+            email: None,
+            scope: String::new(),
+            needs_reauth: false,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn sign_in(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let config = Config::load(&state.config_path).map_err(|e| e.to_string())?;
+    if config.google.client_id.trim().is_empty() {
+        return Err("Set your Google OAuth client id in Settings first".into());
+    }
+
+    let client_id = config.google.client_id.clone();
+    let secret = secrets::load_client_secret().map_err(|e| e.to_string())?;
+    let http = state.http.clone();
+    let progress = state.progress.clone();
+    let app_for_events = app.clone();
+
+    // The loopback listener must live in the blocking thread pool.
+    let handle = state.runtime.spawn(async move {
+        let server = auth::LoopbackServer::bind().map_err(|e| e.to_string())?;
+        let redirect_uri = server.redirect_uri.clone();
+        let pkce = auth::Pkce::generate();
+        let csrf = auth::random_state();
+        let url = auth::authorization_url(&client_id, &redirect_uri, &csrf, &pkce.challenge);
+
+        // Open the *system* browser, never an embedded webview.
+        open::that(&url).map_err(|e| format!("failed to open the browser: {e}"))?;
+        if let Ok(mut p) = progress.lock() {
+            p.status = "Waiting for Google login in your browser…".into();
+            p.message = url.clone();
+        }
+        let _ = app_for_events.emit("auth-browser-opened", url.clone());
+
+        let params =
+            tokio::task::spawn_blocking(move || server.wait_for_callback(Duration::from_secs(300)))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+
+        let code = params
+            .get("code")
+            .cloned()
+            .ok_or_else(|| "the callback did not contain a code".to_string())?;
+        if params.get("state").cloned().unwrap_or_default() != csrf {
+            return Err("OAuth state mismatch (possible CSRF)".into());
+        }
+
+        let tokens = auth::exchange_code(
+            &http,
+            &client_id,
+            secret.as_deref(),
+            &redirect_uri,
+            &code,
+            &pkce.verifier,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // Scope enforcement: only drive.file is acceptable.
+        tokens.enforce_scope_policy().map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
+        secrets::store_tokens(&json).map_err(|e| e.to_string())?;
+
+        let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
+        Ok::<String, String>(drive.current_user_email().await.unwrap_or_default())
+    });
+
+    let email = handle.await.map_err(|e| e.to_string())??;
+    if let Ok(mut p) = app.state::<AppState>().progress.lock() {
+        p.status = "Idle".into();
+        p.message = format!("Signed in as {email}");
+    }
+    let _ = app.emit("auth-changed", email.clone());
+    Ok(email)
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let http = state.http.clone();
+    if let Some(json) = secrets::load_tokens().map_err(|e| e.to_string())? {
+        if let Ok(tokens) = serde_json::from_str::<TokenSet>(&json) {
+            let _ = auth::revoke(&http, &tokens.access_token).await;
+        }
+    }
+    secrets::clear_tokens().map_err(|e| e.to_string())?;
+    let _ = app.emit("auth-changed", String::new());
+    Ok(())
+}
+
+/// Refresh the access token when it is about to expire.
+async fn ensure_fresh_token(http: &reqwest::Client, config: &Config) -> Result<TokenSet, String> {
+    let json = secrets::load_tokens()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Sign in with Google before running a backup".to_string())?;
+    let tokens: TokenSet = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+
+    if !tokens.is_expired(auth::now_unix()) {
+        return Ok(tokens);
+    }
+
+    let refresh = tokens.refresh_token.clone().ok_or_else(|| {
+        "Google session expired and there is no refresh token — sign in again".to_string()
+    })?;
+    let secret = secrets::load_client_secret().map_err(|e| e.to_string())?;
+    let fresh = auth::refresh_token(http, &config.google.client_id, secret.as_deref(), &refresh)
+        .await
+        .map_err(|e| format!("cannot refresh the Google token: {e}"))?;
+    fresh.enforce_scope_policy().map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&fresh).map_err(|e| e.to_string())?;
+    secrets::store_tokens(&json).map_err(|e| e.to_string())?;
+    Ok(fresh)
+}
+
+// --------------------------------------------------------------------- backup
+
+fn history_path() -> PathBuf {
+    Config::data_dir().join("history.json")
+}
+
+fn load_history() -> Vec<HistoryEntry> {
+    std::fs::read_to_string(history_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_history(entries: &[HistoryEntry]) {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(entries) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn push_history(state: &AppState, entry: HistoryEntry) {
+    if let Ok(mut h) = state.history.lock() {
+        h.insert(0, entry);
+        h.truncate(50);
+        save_history(&h);
+    }
+}
+
+/// Run one backup pass. Used by the UI button, the scheduler and the head-less CLI.
+pub async fn run_backup(app: AppHandle) -> Result<HistoryEntry, String> {
+    let state = app.state::<AppState>();
+    let http = state.http.clone();
+    let progress_arc = state.progress.clone();
+    let cancel = state.cancel.clone();
+    let pause = state.pause.clone();
+    let app_for_events = app.clone();
+
+    // Settings are re-read on every execution, including scheduled runs.
+    let config = Config::load(&state.config_path).map_err(|e| e.to_string())?;
+    config.validate().map_err(|e| e.to_string())?;
+
+    let tokens = ensure_fresh_token(&http, &config).await?;
+    let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
+
+    let state_path = StateStore::default_path();
+    let mut store = StateStore::load(&state_path).map_err(|e| e.to_string())?;
+
+    let progress_cb: Box<dyn Fn(ProgressEvent) + Send + Sync> = Box::new(move |event| {
+        if let Ok(mut p) = progress_arc.lock() {
+            *p = event.clone();
+        }
+        let _ = app_for_events.emit("backup-progress", event);
+    });
+
+    let request = backup::RunRequest {
+        drive: &drive,
+        config: &config,
+        state: &mut store,
+        cancel,
+        pause,
+        progress: progress_cb,
+        lock_path: Config::data_dir().join("run.lock"),
+    };
+
+    let report = match backup::run_pass(request).await {
+        Ok(r) => r,
+        Err(e) => {
+            let now = chrono::Local::now().to_rfc3339();
+            let entry = HistoryEntry {
+                started_at: now.clone(),
+                finished_at: now,
+                files: 0,
+                bytes: 0,
+                status: "Error".into(),
+                message: e.clone(),
+            };
+            let st = app.state::<AppState>();
+            push_history(&st, entry);
+            if let Ok(mut p) = st.progress.lock() {
+                p.status = "Error".into();
+                p.message = e.clone();
+            }
+            let _ = app.emit("backup-error", e.clone());
+            return Err(e);
+        }
+    };
+
+    let entry = HistoryEntry::from(&report);
+    push_history(&state, entry.clone());
+    Ok(entry)
+}
+
+#[tauri::command]
+async fn start_backup(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err("a backup is already running".into());
+    }
+    state.cancel.store(false, Ordering::SeqCst);
+    state.pause.store(false, Ordering::SeqCst);
+    let app2 = app.clone();
+    let handle = state.runtime.spawn(async move {
+        let result = run_backup(app2.clone()).await;
+        let st = app2.state::<AppState>();
+        st.running.store(false, Ordering::SeqCst);
+        st.pause.store(false, Ordering::SeqCst);
+        if let Err(e) = &result {
+            let _ = app2.emit("backup-error", e.clone());
+        }
+        let status = result
+            .map(|e| e.status)
+            .unwrap_or_else(|e| format!("Error: {e}"));
+        let _ = app2.emit("backup-finished", status);
+    });
+    // Detach: the UI keeps updating through events.
+    std::mem::drop(handle);
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_backup(state: State<'_, AppState>) -> Result<(), String> {
+    state.cancel.store(true, Ordering::SeqCst);
+    state.pause.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_backup(state: State<'_, AppState>) -> Result<(), String> {
+    state.pause.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_backup(state: State<'_, AppState>) -> Result<(), String> {
+    state.pause.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_progress(state: State<'_, AppState>) -> Result<ProgressEvent, String> {
+    state
+        .progress
+        .lock()
+        .map(|p| p.clone())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    state
+        .history
+        .lock()
+        .map(|h| h.clone())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_destination() -> Result<(), String> {
+    // Read-only navigation in the user's browser (Drive "My Drive").
+    open::that("https://drive.google.com/drive/my-drive")
+        .map_err(|e| format!("cannot open the browser: {e}"))
+}
+
+// --------------------------------------------------------------------- update
+
+fn updater_for(app: &AppHandle) -> Updater {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut updater = Updater::locate(REPO, env!("CARGO_PKG_VERSION"), &exe_dir);
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        updater = updater.with_extra_dir(resource_dir);
+    }
+    updater
+}
+
+#[tauri::command]
+async fn check_updates(app: AppHandle) -> Result<updater::UpdateStatus, String> {
+    let updater = updater_for(&app);
+    let result = tokio::task::spawn_blocking(move || updater.check())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("update-checked", result.clone());
+    Ok(result)
+}
+
+#[tauri::command]
+async fn apply_update(app: AppHandle) -> Result<updater::UpdateStatus, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let updater = updater_for(&app);
+    let result = tokio::task::spawn_blocking(move || updater.apply(&exe_dir, Some(&exe)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("update-applied", result.clone());
+    Ok(result)
+}
+
+// ------------------------------------------------------------------- scheduler
+
+fn spawn_scheduler(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        let state = app.state::<AppState>();
+        if state.running.load(Ordering::SeqCst) {
+            continue;
+        }
+        let config = match Config::load(&state.config_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let next = match scheduler::next_run(&config.schedule, chrono::Local::now()) {
+            Some(n) => n,
+            None => continue,
+        };
+        // Run when we are within one scheduler tick of the planned time.
+        if next.in_seconds(chrono::Local::now()).abs() <= 60 {
+            state.cancel.store(false, Ordering::SeqCst);
+            state.pause.store(false, Ordering::SeqCst);
+            state.running.store(true, Ordering::SeqCst);
+            let app2 = app.clone();
+            let handle = state.runtime.spawn(async move {
+                let _ = run_backup(app2.clone()).await;
+                let st = app2.state::<AppState>();
+                st.running.store(false, Ordering::SeqCst);
+            });
+            std::mem::drop(handle);
+        }
+    });
+}
+
+// ------------------------------------------------------------------ headless
+
+/// Head-less execution: `gdrive-backup run --once`.
+///
+/// Uses the very same core code path as the GUI (config is read from disk again),
+/// so this can be called from a systemd timer, launchd agent or Task Scheduler.
+pub fn run_headless() -> i32 {
+    let config_path = Config::default_path();
+    let config = match Config::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", config_path.display());
+            return 2;
+        }
+    };
+    if let Err(e) = config.validate() {
+        eprintln!("invalid configuration: {e}");
+        return 2;
+    }
+
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot build the HTTP client: {e}");
+            return 2;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cannot start the async runtime: {e}");
+            return 2;
+        }
+    };
+
+    runtime.block_on(async move {
+        let tokens = match ensure_fresh_token(&http, &config).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{e}");
+                return 3;
+            }
+        };
+        let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
+        let state_path = StateStore::default_path();
+        let mut store = match StateStore::load(&state_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read the backup state: {e}");
+                return 4;
+            }
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let progress: Box<dyn Fn(ProgressEvent) + Send + Sync> = Box::new(|event| {
+            println!(
+                "[{}] {}/{} files — {}/{} bytes — {}",
+                event.status,
+                event.files_done,
+                event.files_total,
+                event.bytes_done,
+                event.bytes_total,
+                if event.message.is_empty() {
+                    event.current_file
+                } else {
+                    event.message
+                }
+            );
+        });
+
+        let request = backup::RunRequest {
+            drive: &drive,
+            config: &config,
+            state: &mut store,
+            cancel,
+            pause,
+            progress,
+            lock_path: Config::data_dir().join("run.lock"),
+        };
+
+        match backup::run_pass(request).await {
+            Ok(report) => {
+                println!(
+                    "{}: {} file(s) uploaded, {} unchanged, {} missing locally",
+                    report.status,
+                    report.files_uploaded,
+                    report.files_unchanged,
+                    report.files_missing_locally
+                );
+                if !report.errors.is_empty() {
+                    for e in &report.errors {
+                        eprintln!("error: {e}");
+                    }
+                    return 1;
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("backup failed: {e}");
+                1
+            }
+        }
+    })
+}
+
+/// Entry point used by `main.rs` when a window is wanted.
+pub fn run() {
+    let state = AppState::new();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            validate_sources,
+            pick_folder,
+            set_client_secret,
+            schedule_description,
+            next_run_info,
+            auth_status,
+            sign_in,
+            sign_out,
+            start_backup,
+            cancel_backup,
+            pause_backup,
+            resume_backup,
+            get_progress,
+            get_history,
+            open_destination,
+            check_updates,
+            apply_update,
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let state = app.state::<AppState>();
+            // Run-on-start (optional, only when the schedule is enabled).
+            if let Ok(config) = Config::load(&state.config_path) {
+                if scheduler::should_run_on_start(&config.schedule, chrono::Local::now()) {
+                    let app2 = handle.clone();
+                    let st = app2.state::<AppState>();
+                    st.running.store(true, Ordering::SeqCst);
+                    let handle = st.runtime.spawn(async move {
+                        let _ = run_backup(app2.clone()).await;
+                        let st = app2.state::<AppState>();
+                        st.running.store(false, Ordering::SeqCst);
+                    });
+                    std::mem::drop(handle);
+                }
+            }
+            spawn_scheduler(handle);
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running the gDrive-Backup application");
+}
