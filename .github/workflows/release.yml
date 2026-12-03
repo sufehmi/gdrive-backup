@@ -23,7 +23,9 @@ jobs:
   # assets for its own target and uploads them as a workflow artifact.
   build:
     name: build ${{ matrix.name }}
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64'
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
+      && !endsWith(github.ref_name, '-arm')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -163,7 +165,9 @@ jobs:
   publish:
     name: publish release
     needs: build
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64'
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
+      && !endsWith(github.ref_name, '-arm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -181,6 +185,11 @@ jobs:
             fi
           else
             TAG="${{ github.ref_name }}"
+            # A "<version>-arm" tag rebuilds only the aarch64 Linux asset and
+            # appends it to the release of "<version>".
+            case "$TAG" in
+              *-arm) TAG="${TAG%-arm}" ;;
+            esac
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
@@ -226,6 +235,9 @@ jobs:
             TAG="v${{ inputs.version }}"
           else
             TAG="${{ github.ref_name }}"
+            case "$TAG" in
+              *-arm) TAG="${TAG%-arm}" ;;
+            esac
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
