@@ -101,9 +101,49 @@ gdrive-backup-linux-x86_64.tar.gz
 gdrive-backup-linux-aarch64.tar.gz
 gdrive-backup-macos-x86_64.tar.gz
 gdrive-backup-macos-aarch64.tar.gz
+gdrive-backup-macos-x86_64-app.zip     # .app bundle for Intel Macs
+gdrive-backup-macos-aarch64-app.zip    # .app bundle for Apple Silicon
 gdrive-backup-windows-x86_64.zip
+*.deb                                  # Linux x86_64 package
+*.msi                                  # Windows installer
 checksums.txt      # lines: <SHA256>  <file-name>
 ```
+
+## Download
+
+Pre-built binaries are attached to the GitHub release:
+
+```
+https://github.com/sufehmi/gdrive-backup/releases/latest
+```
+
+Pick the asset for your machine:
+
+| File | Platform |
+|---|---|
+| `gdrive-backup-macos-aarch64-app.zip` | macOS Apple Silicon (M1/M2/M3/M4), double-clickable app |
+| `gdrive-backup-macos-x86_64-app.zip` | macOS Intel, double-clickable app |
+| `gdrive-backup-macos-aarch64.tar.gz` | macOS Apple Silicon, command-line binary |
+| `gdrive-backup-linux-x86_64.tar.gz` | Linux x86_64 |
+| `gdrive-backup-linux-aarch64.tar.gz` | Linux aarch64 / ARM64 |
+
+Verify the SHA-256 before running:
+
+```bash
+sha256sum -c checksums.txt
+```
+
+**macOS:** the `.app` is unsigned, so clear the quarantine flag once after unzipping:
+
+```bash
+xattr -dr com.apple.quarantine ~/Downloads/gDrive-Backup.app
+mv ~/Downloads/gDrive-Backup.app /Applications/
+open /Applications/gDrive-Backup.app
+```
+
+**Linux:** unpack and run the binary (`tar -xzf ... && chmod +x gdrive-backup`). The
+WebKitGTK runtime must be present (`libwebkit2gtk-4.1-0` and `libgtk-3-0` on
+Debian/Ubuntu); on x86_64 the `.deb` package installs the dependencies for you.
 
 ## Build
 
