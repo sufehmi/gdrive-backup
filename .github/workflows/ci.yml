@@ -247,11 +247,16 @@ jobs:
           Write-Host $out
           if ($helperExit -ne 0) { Write-Error "helper exit code $helperExit, output: $out"; exit 1 }
           if ($out -notmatch 'status=updated') { Write-Error "not updated: $out"; exit 1 }
-          if ((Get-Content (Join-Path $install "gdrive-backup.exe") -Raw) -ne 'NEW-BINARY') {
-            Write-Error "binary was not replaced"; exit 1
+          # Set-Content writes a trailing CRLF, so compare trimmed.
+          $installed = (Get-Content (Join-Path $install "gdrive-backup.exe") -Raw).Trim()
+          if ($installed -ne 'NEW-BINARY') {
+            Write-Error "binary was not replaced (got: $installed)"; exit 1
           }
-          if (-not (Test-Path (Join-Path $install "gdrive-backup.exe.bak"))) {
-            Write-Error "no .bak backup"; exit 1
+          # The backup must hold the OLD binary, proving the swap really
+          # moved the previous executable aside instead of copying over it.
+          $backup = (Get-Content (Join-Path $install "gdrive-backup.exe.bak") -Raw).Trim()
+          if ($backup -ne 'OLD-BINARY') {
+            Write-Error "backup does not hold the old binary (got: $backup)"; exit 1
           }
           Write-Host "WINDOWS_APPLY_E2E_OK"
 
