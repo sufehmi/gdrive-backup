@@ -640,4 +640,26 @@ message=versi 1.1.0 tersedia\n";
         // parsed from $ScriptArgs instead.
         assert!(!EMBEDDED_PS1.contains("[switch] $Check"));
     }
+
+    /// Check and apply are one mode flag, not two.
+    ///
+    /// With two separate flags (`$Check` defaulting to true, `$Apply` set by
+    /// `--apply`), `--apply` still took the check path: the helper answered
+    /// "update available" with exit code 10 and never installed anything. The
+    /// Windows end-to-end test in CI caught this.
+    #[test]
+    fn both_helpers_use_one_mode_flag() {
+        assert!(
+            EMBEDDED_PS1.contains("$CheckOnly = $true"),
+            "helper powershell harus memakai satu flag mode"
+        );
+        assert!(EMBEDDED_PS1.contains("'--apply'   { $CheckOnly = $false"));
+        assert!(
+            !EMBEDDED_PS1.contains("$Apply = $false"),
+            "helper powershell tidak boleh punya flag mode terpisah"
+        );
+        // The shell helper has always used a single CHECK_ONLY flag.
+        assert!(EMBEDDED_SH.contains("CHECK_ONLY=1"));
+        assert!(EMBEDDED_SH.contains("--apply)            CHECK_ONLY=0"));
+    }
 }

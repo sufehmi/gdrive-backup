@@ -37,8 +37,9 @@ $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------- arg parsing
 # The argument contract is identical to the shell helper: --name value.
-$Check = $true
-$Apply = $false
+# One mode flag decides check vs apply, exactly like CHECK_ONLY in the shell
+# helper. Two separate flags would let `--apply` still run the check path.
+$CheckOnly = $true
 $DryRun = $false
 $CurrentVersion = $env:GDB_CURRENT_VERSION
 $Repo = $(if ($env:GDB_UPDATE_REPO) { $env:GDB_UPDATE_REPO } else { 'sufehmi/gdrive-backup' })
@@ -169,8 +170,8 @@ while ($i -lt $ScriptArgs.Count) {
     $arg = $ScriptArgs[$i]
     $needsValue = $true
     switch ($arg) {
-        '--check'   { $Check = $true;  $needsValue = $false }
-        '--apply'   { $Apply = $true;  $needsValue = $false }
+        '--check'   { $CheckOnly = $true;  $needsValue = $false }
+        '--apply'   { $CheckOnly = $false; $needsValue = $false }
         '--dry-run' { $DryRun = $true; $needsValue = $false }
         default {
             switch ($arg) {
@@ -195,11 +196,11 @@ while ($i -lt $ScriptArgs.Count) {
     if ($needsValue) { $i += 2 } else { $i += 1 }
 }
 $script:CurrentVersion = $CurrentVersion
-$script:ApplyMode = $Apply
+$script:ApplyMode = -not $CheckOnly
 
 # Tunggu aplikasi keluar SEBELUM mengunduh/menimpa apa pun. File .exe yang
 # sedang berjalan dikunci oleh Windows dan tidak dapat ditimpa.
-if ($Apply) {
+if ($script:ApplyMode) {
     if ($WaitPid -gt 0) {
         Write-Log "menunggu proses $WaitPid keluar..."
         try {
@@ -252,7 +253,7 @@ if (-not $AssetUrl) {
 if (-not $Tag) { $Tag = "v$($script:LatestVersion)" }
 if (-not $ChecksumsUrl) { $ChecksumsUrl = "https://github.com/$Repo/releases/download/$Tag/checksums.txt" }
 
-if ($Check) {
+if ($CheckOnly) {
     $script:Message = "versi $($script:LatestVersion) tersedia"
     $script:UpdateAvailable = 'true'
     Write-Out 'status=update_available'
