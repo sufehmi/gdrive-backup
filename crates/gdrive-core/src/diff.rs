@@ -296,7 +296,9 @@ pub fn unique_rel_path(
             Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
             None => ("", rel_path),
         };
-        let short = &drive_file_id[..drive_file_id.len().min(8)];
+        // Take the first 8 characters (not bytes) so a non-ASCII id can never
+        // split a character boundary.
+        let short: String = drive_file_id.chars().take(8).collect();
         let candidate = format!("{dir}{name} ({short})");
         let candidate_key = candidate.to_lowercase();
         taken.insert(candidate_key, drive_file_id.to_string());
