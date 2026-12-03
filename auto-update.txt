@@ -6,6 +6,6 @@
 # Contoh isi minimal:
 #   1.0.0
 #
-version=1.0.0
+version=1.0.1
 released_at=2026-12-03
-notes=Backup incremental satu arah dari Google Drive ke folder lokal (Rust + Tauri); akses Google Drive read-only murni (scope drive.readonly saja)
+notes=Perbaikan: tombol "Sign in with Google" kini membuka browser sistem di Linux (sebelumnya tidak terjadi); dropdown di Settings kini kontras dan terbaca

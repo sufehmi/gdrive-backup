@@ -1,5 +1,31 @@
 # gDrive-Backup release notes
 
+## 1.0.1
+
+Bug-fix release.
+
+### Fixed
+
+- **"Sign in with Google" did nothing on Linux.** The button now opens the system
+  browser and starts the Google consent screen.
+  - The keychain (Secret Service / D-Bus) is no longer read on the UI thread, so
+    a slow secret service can no longer freeze the sign-in flow. Keychain calls
+    now run on a helper thread with a 3 second deadline and fall back to the
+    encrypted file when they time out.
+  - The browser is launched *before* the keychain is touched, so the consent
+    screen appears immediately.
+  - The launcher (`xdg-open`, `gio`, `gnome-open`, `kde-open`, `sensible-browser`,
+    `firefox`, `chromium`, `google-chrome`, plus `$BROWSER`) is started detached
+    and is never waited for — the old helper blocked until the browser exited.
+  - If no browser can be launched, the OAuth URL is shown in Settings as a
+    clickable link with a "Copy sign-in link" button.
+- **Settings dropdowns were unreadable.** The dropdown list was rendered light
+  grey on white. The interface now declares a dark colour scheme, draws its own
+  arrow, gives every option an explicit background, and marks the selected entry.
+- **Sign-in errors were invisible.** They were written to the message line of the
+  Backup tab. There is now a dedicated status line in Settings, and the account
+  state in the header updates live.
+
 ## 1.0.0
 
 First release of the desktop application.
