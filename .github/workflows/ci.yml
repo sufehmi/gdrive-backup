@@ -25,6 +25,28 @@ jobs:
       - name: Clippy
         run: cargo clippy -p gdrive-core --all-targets -- -D warnings
 
+  version-consistency:
+    name: version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The version must be identical everywhere
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          tauri_version="$(sed -n 's/.*"version": "\(.*\)".*/\1/p' src-tauri/tauri.conf.json | head -1)"
+          manifest_version="$(sed -n 's/^version=\(.*\)$/\1/p' auto-update.txt | head -1)"
+          echo "cargo=$cargo_version tauri=$tauri_version manifest=$manifest_version"
+          if [ "$cargo_version" != "$tauri_version" ]; then
+            echo "::error::Cargo.toml ($cargo_version) and tauri.conf.json ($tauri_version) disagree"
+            exit 1
+          fi
+          if [ "$cargo_version" != "$manifest_version" ]; then
+            echo "::error::Cargo.toml ($cargo_version) and auto-update.txt ($manifest_version) disagree"
+            exit 1
+          fi
+          echo "VERSION_CONSISTENT: $cargo_version"
+
   shell-helpers:
     name: auto-update helper scripts
     runs-on: ubuntu-latest

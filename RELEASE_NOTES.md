@@ -1,5 +1,15 @@
 # gDrive-Backup release notes
 
+## 1.0.2
+
+### Fixed
+
+- The selected entry in a Settings dropdown is now dark text on the accent
+  colour instead of white. White on that accent was only 2.85:1 and failed
+  WCAG AA; it is now 6.60:1. The closed dropdown itself measures 13.92:1.
+- The `.deb` and `.msi` file names now carry the release version. They were
+  still named `1.0.0` in the `1.0.1` release.
+
 ## 1.0.1
 
 Bug-fix release.
