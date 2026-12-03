@@ -10,20 +10,6 @@ anything on Drive.
 Repository status: **specification + auto-update helpers + application source**. The source
 tree is the authoritative description of the implementation.
 
-## Contents
-
-| Path | Description |
-|---|---|
-| `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, read-only Drive client, downloader, scheduler, updater |
-| `src-tauri/` | Tauri application shell: commands, events, keyring-backed secrets, menus |
-| `ui/` | Static frontend (HTML/CSS/JS, **no bundler / no Node**) |
-| `auto-update.txt` | Latest-version manifest; first non-comment line = latest semver |
-| `scripts/auto-update.sh` | Auto-update helper (Linux/macOS) |
-| `scripts/auto-update.ps1` | Auto-update helper (Windows/PowerShell) |
-| `scripts/release.sh` | Build + package assets + `checksums.txt` for a GitHub Release |
-| `.github/workflows/ci.yml` | Core tests, clippy, shellcheck and cross-platform Tauri builds (Linux/macOS/Windows) |
-| `.github/workflows/release.yml` | Tag-triggered release build: bundles, `checksums.txt`, GitHub Release assets |
-
 ## Features
 
 - **Browser-based Google sign-in** — OAuth2 Authorization Code + PKCE against a local
@@ -129,6 +115,20 @@ cargo test -p gdrive-core
 cargo tauri build
 scripts/release.sh            # build + package into dist/
 ```
+
+## Contents
+
+| Path | Description |
+|---|---|
+| `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, read-only Drive client, downloader, scheduler, updater |
+| `src-tauri/` | Tauri application shell: commands, events, keyring-backed secrets, menus |
+| `ui/` | Static frontend (HTML/CSS/JS, **no bundler / no Node**) |
+| `auto-update.txt` | Latest-version manifest; first non-comment line = latest semver |
+| `scripts/auto-update.sh` | Auto-update helper (Linux/macOS) |
+| `scripts/auto-update.ps1` | Auto-update helper (Windows/PowerShell) |
+| `scripts/release.sh` | Build + package assets + `checksums.txt` for a GitHub Release |
+| `.github/workflows/ci.yml` | Core tests, clippy, shellcheck and cross-platform Tauri builds (Linux/macOS/Windows) |
+| `.github/workflows/release.yml` | Tag-triggered release build: bundles, `checksums.txt`, GitHub Release assets |
 
 ## License
 
