@@ -207,11 +207,33 @@ jobs:
           fi
           sha256sum $FILES > checksums.txt
           cat checksums.txt
+      - name: Extract the notes for this version only
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${TAG#v}"
+          # RELEASE_NOTES.md keeps the history of every release. Only the
+          # section of the version being published, plus the version-independent
+          # install instructions and access policy, belong on the release page.
+          # Otherwise stale instructions from older versions leak into the body
+          # and point at asset names that no longer exist.
+          awk -v want="$VERSION" '
+            /^## / {
+              heading = substr($0, 4)
+              in_section = (heading == want || heading == "Install" || heading == "Google Drive access policy")
+            }
+            in_section { print }
+          ' RELEASE_NOTES.md > release-body.md
+          if [ ! -s release-body.md ]; then
+            echo "::error::no RELEASE_NOTES.md section found for version $VERSION"
+            exit 1
+          fi
+          cat release-body.md
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: gDrive-Backup ${{ steps.meta.outputs.tag }}
-          body_path: RELEASE_NOTES.md
+          body_path: release-body.md
           files: |
             dist/*
           fail_on_unmatched_files: false

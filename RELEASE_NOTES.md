@@ -1,5 +1,78 @@
 # gDrive-Backup release notes
 
+## Install
+
+Windows, macOS (Apple Silicon and Intel) and Linux (x86_64 and aarch64).
+
+| File | Platform |
+|---|---|
+| `gdrive-backup-macos-aarch64.tar.gz` | macOS Apple Silicon (M1/M2/M3/M4) — command-line binary |
+| `gdrive-backup-macos-aarch64-app.zip` | macOS Apple Silicon — double-clickable `.app` |
+| `gdrive-backup-macos-x86_64.tar.gz` | macOS Intel — command-line binary |
+| `gdrive-backup-macos-x86_64-app.zip` | macOS Intel — double-clickable `.app` |
+| `gdrive-backup-linux-x86_64.tar.gz` | Linux x86_64 (plus a `.deb` package) |
+| `gdrive-backup-linux-aarch64.tar.gz` | Linux aarch64 / ARM64 (Raspberry Pi, ARM servers) |
+| `gdrive-backup-windows-x86_64.zip` | Windows x86_64 (plus an `.msi` installer) |
+| `checksums.txt` | SHA-256 of every asset above |
+
+Verify a download before running it:
+
+```bash
+sha256sum -c checksums.txt
+```
+
+### Install on macOS
+
+The `.app` bundle is unsigned, so Gatekeeper blocks the first launch. Either move it to
+`/Applications` and open it once via right-click → **Open**, or clear the quarantine flag:
+
+```bash
+unzip gdrive-backup-macos-aarch64-app.zip
+xattr -dr com.apple.quarantine ~/Downloads/gDrive-Backup.app
+mv ~/Downloads/gDrive-Backup.app /Applications/
+open /Applications/gDrive-Backup.app
+```
+
+The command-line variant is a single binary:
+
+```bash
+tar -xzf gdrive-backup-macos-aarch64.tar.gz
+chmod +x gdrive-backup
+./gdrive-backup
+```
+
+### Install on Linux
+
+```bash
+tar -xzf gdrive-backup-linux-x86_64.tar.gz
+chmod +x gdrive-backup
+./gdrive-backup
+```
+
+On Debian/Ubuntu the `.deb` package is also provided. Its file name carries the
+release version, for example:
+
+```bash
+sudo apt install ./gDrive-Backup_1.0.2_amd64.deb
+```
+
+Check the release page for the exact file name of the version you are installing
+(`gDrive-Backup_<version>_amd64.deb` or `gDrive-Backup_<version>_arm64.deb`).
+
+The aarch64 build needs the WebKitGTK runtime on the target machine
+(`libwebkit2gtk-4.1-0`, `libgtk-3-0`); install them with the package manager of your
+distribution before starting the application.
+
+## Google Drive access policy
+
+- **Strictly read-only.** Google Drive is only ever read; the application never creates,
+  uploads, updates, renames, moves, shares or deletes anything on Drive.
+- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.readonly`.
+- The Drive client has no write methods at all — only `GET` requests (`files.list`,
+  `files.get`, `files.get?alt=media`, `files.export`).
+- A file that disappears from Drive is never deleted locally; the local copy is kept and
+  the run is recorded in the history.
+
 ## 1.0.2
 
 ### Fixed
@@ -9,6 +82,8 @@
   WCAG AA; it is now 6.60:1. The closed dropdown itself measures 13.92:1.
 - The `.deb` and `.msi` file names now carry the release version. They were
   still named `1.0.0` in the `1.0.1` release.
+- The release page no longer repeats the notes of older versions, so the
+  install instructions always match the assets of the current release.
 
 ## 1.0.1
 
@@ -60,72 +135,3 @@ First release of the desktop application.
 - Backup history persisted between runs.
 - Self-update: check for a newer version from `auto-update.txt` and install it with the
   bundled helper script (SHA-256 verified, atomic install, `.bak` of the old binary).
-
-### Google Drive access policy
-
-- **Strictly read-only.** Google Drive is only ever read; the application never creates,
-  uploads, updates, renames, moves, shares or deletes anything on Drive.
-- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.readonly`.
-- The Drive client has no write methods at all — only `GET` requests (`files.list`,
-  `files.get`, `files.get?alt=media`, `files.export`).
-- A file that disappears from Drive is never deleted locally; the local copy is kept and
-  the run is recorded in the history.
-
-### Platforms and downloads
-
-Windows, macOS (Apple Silicon and Intel) and Linux (x86_64 and aarch64).
-
-| File | Platform |
-|---|---|
-| `gdrive-backup-macos-aarch64.tar.gz` | macOS Apple Silicon (M1/M2/M3/M4) — command-line binary |
-| `gdrive-backup-macos-aarch64-app.zip` | macOS Apple Silicon — double-clickable `.app` |
-| `gdrive-backup-macos-x86_64.tar.gz` | macOS Intel — command-line binary |
-| `gdrive-backup-macos-x86_64-app.zip` | macOS Intel — double-clickable `.app` |
-| `gdrive-backup-linux-x86_64.tar.gz` | Linux x86_64 (plus a `.deb` package) |
-| `gdrive-backup-linux-aarch64.tar.gz` | Linux aarch64 / ARM64 (Raspberry Pi, ARM servers) |
-| `gdrive-backup-windows-x86_64.zip` | Windows x86_64 (plus an `.msi` installer) |
-| `checksums.txt` | SHA-256 of every asset above |
-
-Verify a download before running it:
-
-```bash
-sha256sum -c checksums.txt
-```
-
-### Install on macOS
-
-The `.app` bundle is unsigned, so Gatekeeper blocks the first launch. Either move it to
-`/Applications` and open it once via right-click → **Open**, or clear the quarantine flag:
-
-```bash
-unzip gdrive-backup-macos-aarch64-app.zip
-xattr -dr com.apple.quarantine ~/Downloads/gDrive-Backup.app
-mv ~/Downloads/gDrive-Backup.app /Applications/
-open /Applications/gDrive-Backup.app
-```
-
-The command-line variant is a single binary:
-
-```bash
-tar -xzf gdrive-backup-macos-aarch64.tar.gz
-chmod +x gdrive-backup
-./gdrive-backup
-```
-
-### Install on Linux
-
-```bash
-tar -xzf gdrive-backup-linux-x86_64.tar.gz
-chmod +x gdrive-backup
-./gdrive-backup
-```
-
-On Debian/Ubuntu x86_64 the `.deb` package is also provided:
-
-```bash
-sudo apt install ./gdrive-backup_1.0.0_amd64.deb
-```
-
-The aarch64 build needs the WebKitGTK runtime on the target machine
-(`libwebkit2gtk-4.1-0`, `libgtk-3-0`); install them with the package manager of your
-distribution before starting the application.
