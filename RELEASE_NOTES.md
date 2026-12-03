@@ -53,7 +53,7 @@ On Debian/Ubuntu the `.deb` package is also provided. Its file name carries the
 release version, for example:
 
 ```bash
-sudo apt install ./gDrive-Backup_1.0.3_amd64.deb
+sudo apt install ./gDrive-Backup_<version>_amd64.deb
 ```
 
 Check the release page for the exact file name of the version you are installing
@@ -72,6 +72,30 @@ distribution before starting the application.
   `files.get`, `files.get?alt=media`, `files.export`).
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
+
+## 1.0.5
+
+### Fixed
+
+- **"Installed version" in Settings now reports the version of the running
+  binary.** It was read from the configuration file, which kept the version
+  that was current when the settings were last saved — an installation
+  updated by the updater still displayed `1.0.0`.
+- **Google sign-in no longer ends in `invalid_request: client_secret is
+  missing` after the whole browser login.** Google's token endpoint rejects
+  the exchange of a Desktop-app client when no client secret is sent. The
+  application now checks that a client secret is stored *before* the browser
+  opens and says exactly where to paste it, and the token endpoint's error
+  messages are translated into actionable ones instead of raw JSON.
+- The Settings fields now explain where the OAuth client id comes from (a
+  link to Google's guide, with "Desktop app" as the application type) and that
+  the client secret is required as well.
+
+### Changed
+
+- **"Run when the app starts" is now off by default.** Opening the
+  application no longer starts a backup unless the option is enabled in
+  Settings. Existing configurations keep their saved value.
 
 ## 1.0.4
 

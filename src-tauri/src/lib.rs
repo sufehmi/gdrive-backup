@@ -94,9 +94,22 @@ fn get_config(state: State<'_, AppState>) -> Result<Config, String> {
     Config::load(&state.config_path).map_err(|e| e.to_string())
 }
 
+/// Version of the *running* binary.
+///
+/// This must not be read from the configuration file: `app.version` there is
+/// whatever the last save wrote, so an installation updated through the
+/// updater still showed the old version (e.g. "1.0.0") in Settings.
 #[tauri::command]
-fn save_config(config: Config, state: State<'_, AppState>) -> Result<(), String> {
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn save_config(mut config: Config, state: State<'_, AppState>) -> Result<(), String> {
     // Tokens and the client secret live in the keychain, never in this file.
+    // The stored version is refreshed on every save so the file cannot keep
+    // reporting the version of an older installation.
+    config.app.version = env!("CARGO_PKG_VERSION").to_string();
     config.save(&state.config_path).map_err(|e| e.to_string())
 }
 
@@ -208,6 +221,24 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
     let progress = state.progress.clone();
     let app_for_events = app.clone();
 
+    // Google rejects the token exchange of a Desktop-app client when the
+    // client secret is missing. Check *before* the browser opens: otherwise
+    // the user signs in on Google's page and only then reads "client_secret
+    // is missing" — a failure that looks like the app's fault.
+    let secret = tokio::task::spawn_blocking(secrets::load_client_secret)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let secret =
+        match secret {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => return Err(
+                "No OAuth client secret is stored. Open Settings, paste the client secret of your \
+                 Google OAuth client (the same one that gave you the client id) and try again."
+                    .into(),
+            ),
+        };
+
     // The loopback listener must live in the blocking thread pool.
     let handle = state.runtime.spawn(async move {
         let server = auth::LoopbackServer::bind().map_err(|e| e.to_string())?;
@@ -237,13 +268,8 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
                 format!("failed to open the browser: {e}. Open the link shown in the app manually.")
             })?;
 
-        // Only now (the browser is already on its way) is the keychain read;
-        // it is a blocking D-Bus call and is kept off the async runtime.
-        let secret = tokio::task::spawn_blocking(secrets::load_client_secret)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-
+        // The client secret was already read before the browser opened, so
+        // the exchange never runs with a missing secret.
         let params =
             tokio::task::spawn_blocking(move || server.wait_for_callback(Duration::from_secs(300)))
                 .await
@@ -516,6 +542,36 @@ fn open_backup_folder(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
+/// Hosts the help links in the UI are allowed to point at.
+///
+/// The webview cannot open `https://` links itself, so the UI asks the
+/// backend to launch the system browser. Only these hosts are accepted —
+/// a link in the UI must never be able to send the user somewhere else.
+const HELP_HOSTS: [&str; 4] = [
+    "support.google.com",
+    "console.cloud.google.com",
+    "console.developers.google.com",
+    "developers.google.com",
+];
+
+/// Open a help link in the user's default browser.
+#[tauri::command]
+fn open_help_link(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("refusing to open '{url}': only https URLs are allowed"))?;
+    let host = rest.split('/').next().unwrap_or("");
+    // Strip a port and a trailing dot from the authority.
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+    if !HELP_HOSTS.contains(&host) {
+        return Err(format!("refusing to open '{url}': host is not allowed"));
+    }
+    gdrive_core::browser::open_url(url)
+        .map(|_| ())
+        .map_err(|e| format!("cannot open the browser: {e}"))
+}
+
 #[tauri::command]
 fn open_source_in_drive(state: State<'_, AppState>) -> Result<(), String> {
     // Read-only navigation in the user's browser: the Drive source folder.
@@ -747,6 +803,7 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_config,
+            app_version,
             save_config,
             validate_destination,
             pick_folder,
@@ -764,6 +821,7 @@ pub fn run() {
             get_history,
             open_backup_folder,
             open_source_in_drive,
+            open_help_link,
             check_updates,
             apply_update,
             last_update_status,

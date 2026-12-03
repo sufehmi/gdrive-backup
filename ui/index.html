@@ -88,8 +88,18 @@
         <h2>Google account</h2>
         <label>OAuth client ID (Desktop app)</label>
         <input type="text" id="client-id" placeholder="xxxx.apps.googleusercontent.com" />
+        <p class="hint">
+          How to get your OAuth client ID =
+          <a href="https://support.google.com/cloud/answer/15549257" target="_blank" rel="noopener noreferrer">https://support.google.com/cloud/answer/15549257</a>
+          (in “Application type” choose “Desktop app”)
+        </p>
         <label>OAuth client secret (stored in the OS keychain)</label>
         <input type="password" id="client-secret" placeholder="stored in keychain" />
+        <p class="hint">
+          Required for sign-in: Google rejects the token exchange of a Desktop app client without
+          it. It is the “Client secret” of the same Google OAuth client, stored in the OS keychain
+          and never in the configuration file.
+        </p>
         <div class="row">
           <button class="primary" id="btn-signin">Sign in with Google</button>
           <button class="ghost" id="btn-signout">Sign out</button>

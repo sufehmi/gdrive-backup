@@ -189,6 +189,10 @@ pub struct ScheduleConfig {
     pub at: String,
     /// English weekday name, lowercase; only meaningful for weekly.
     pub weekday: String,
+    /// Run a backup as soon as the application starts.
+    ///
+    /// Disabled by default: starting the app must not silently start a
+    /// transfer. The user opts in from Settings.
     pub run_on_start: bool,
     pub only_if_idle: bool,
 }
@@ -200,7 +204,7 @@ impl Default for ScheduleConfig {
             frequency: Frequency::Daily,
             at: "02:00".into(),
             weekday: "sunday".into(),
-            run_on_start: true,
+            run_on_start: false,
             only_if_idle: false,
         }
     }
@@ -467,6 +471,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::load(&dir.path().join("nope.toml")).unwrap();
         assert_eq!(cfg.app.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// "Run when the app starts" is opt-in.
+    ///
+    /// A fresh installation must not start a backup just because the
+    /// application was opened, so the checkbox is unticked by default.
+    #[test]
+    fn run_on_start_is_disabled_by_default() {
+        let cfg = Config::default();
+        assert!(
+            !cfg.schedule.run_on_start,
+            "run_on_start harus default false (opt-in)"
+        );
+        // Also via the on-disk path a user actually takes: no config file.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(&dir.path().join("nope.toml")).unwrap();
+        assert!(!cfg.schedule.run_on_start);
     }
 
     #[test]

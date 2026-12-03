@@ -148,6 +148,9 @@ optgroup { color: var(--muted); font-weight: 700; }
 
 .message { margin: 14px 0 0; color: var(--muted); font-size: 13px; word-break: break-word; }
 .muted { color: var(--muted); }
+.hint { margin: 6px 0 10px; color: var(--muted); font-size: 12px; word-break: break-word; }
+.hint a { color: var(--focus); }
+.hint a:visited { color: var(--focus); }
 .small { font-size: 12px; }
 code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 

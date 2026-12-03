@@ -47,6 +47,20 @@ document.querySelectorAll('.tab').forEach((btn) => {
   });
 });
 
+// ------------------------------------------------------------------ help links
+// The webview cannot navigate to an external https:// link on its own, so
+// every help link is handed to the backend, which opens the system browser.
+document.querySelectorAll('a[href^="https://"]').forEach((link) => {
+  link.addEventListener('click', async (event) => {
+    event.preventDefault();
+    try {
+      await invoke('open_help_link', { url: link.href });
+    } catch (e) {
+      toast($('message'), String(e), true);
+    }
+  });
+});
+
 // ------------------------------------------------------------------ config
 function collectConfig(base) {
   const cfg = base;
@@ -96,7 +110,7 @@ async function loadConfig() {
   $('sched-at').value = cfg.schedule.at || '02:00';
   $('sched-weekday').value = cfg.schedule.weekday || 'sunday';
   $('sched-on-start').checked = !!cfg.schedule.run_on_start;
-  $('app-version').textContent = cfg.app.version;
+  $('app-version').textContent = await invoke('app_version');
   $('source').textContent = describeSource(cfg.backup);
   $('destination').textContent = cfg.backup.destination_dir || '(not chosen yet)';
   const desc = await invoke('schedule_description', { config: cfg });

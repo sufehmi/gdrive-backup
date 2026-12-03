@@ -34,6 +34,10 @@ pub enum AuthError {
     StateMismatch,
     #[error("the user denied access to Google Drive")]
     Denied,
+    #[error("the OAuth client secret is missing — paste the client secret of your OAuth client into Settings and sign in again")]
+    MissingClientSecret,
+    #[error("Google rejected the OAuth client — the client id or the client secret is wrong")]
+    InvalidClient,
     #[error("http error {status}: {body}")]
     Http { status: u16, body: String },
     #[error("network error: {0}")]
@@ -273,6 +277,39 @@ impl TokenSet {
     }
 }
 
+/// Translate a non-success response from Google's token endpoint into an
+/// actionable error.
+///
+/// The raw body ("invalid_request: client_secret is missing") tells the user
+/// nothing about what to fix in the application, so the well-known cases are
+/// mapped to messages that name the setting to change.
+fn token_endpoint_error(status: reqwest::StatusCode, body: String) -> AuthError {
+    if body.contains("access_denied") {
+        return AuthError::Denied;
+    }
+    if body.contains("client_secret is missing") {
+        return AuthError::MissingClientSecret;
+    }
+    if body.contains("invalid_client") {
+        return AuthError::InvalidClient;
+    }
+    AuthError::Http {
+        status: status.as_u16(),
+        body,
+    }
+}
+
+/// Google requires the client secret of a Desktop-app OAuth client at the
+/// token endpoint (the "optional" column in the reference documentation does
+/// not match what the endpoint enforces). Report that locally instead of
+/// letting the user complete a whole browser login and fail at the end.
+fn require_secret(secret: Option<&str>) -> Result<&str, AuthError> {
+    match secret.map(str::trim) {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(AuthError::MissingClientSecret),
+    }
+}
+
 /// Exchange an authorization code for tokens.
 pub async fn exchange_code(
     http: &reqwest::Client,
@@ -282,15 +319,14 @@ pub async fn exchange_code(
     code: &str,
     verifier: &str,
 ) -> Result<TokenSet, AuthError> {
+    let secret = require_secret(client_secret)?;
     let mut form: HashMap<&str, &str> = HashMap::new();
     form.insert("grant_type", "authorization_code");
     form.insert("code", code);
     form.insert("client_id", client_id);
     form.insert("redirect_uri", redirect_uri);
     form.insert("code_verifier", verifier);
-    if let Some(secret) = client_secret {
-        form.insert("client_secret", secret);
-    }
+    form.insert("client_secret", secret);
 
     let resp = http
         .post(endpoints::TOKEN)
@@ -302,13 +338,7 @@ pub async fn exchange_code(
     let status = resp.status();
     let body = resp.text().await.map_err(AuthError::Network)?;
     if !status.is_success() {
-        if body.contains("access_denied") {
-            return Err(AuthError::Denied);
-        }
-        return Err(AuthError::Http {
-            status: status.as_u16(),
-            body,
-        });
+        return Err(token_endpoint_error(status, body));
     }
 
     let json: serde_json::Value =
@@ -354,13 +384,12 @@ pub async fn refresh_token(
     client_secret: Option<&str>,
     refresh: &str,
 ) -> Result<TokenSet, AuthError> {
+    let secret = require_secret(client_secret)?;
     let mut form: HashMap<&str, &str> = HashMap::new();
     form.insert("grant_type", "refresh_token");
     form.insert("refresh_token", refresh);
     form.insert("client_id", client_id);
-    if let Some(secret) = client_secret {
-        form.insert("client_secret", secret);
-    }
+    form.insert("client_secret", secret);
 
     let resp = http
         .post(endpoints::TOKEN)
@@ -372,10 +401,7 @@ pub async fn refresh_token(
     let status = resp.status();
     let body = resp.text().await.map_err(AuthError::Network)?;
     if !status.is_success() {
-        return Err(AuthError::Http {
-            status: status.as_u16(),
-            body,
-        });
+        return Err(token_endpoint_error(status, body));
     }
 
     let json: serde_json::Value =
@@ -471,6 +497,54 @@ mod tests {
         assert_eq!(q.get("code").unwrap(), "abc/123");
         assert_eq!(q.get("scope").unwrap(), "drive.readonly");
         assert_eq!(q.get("state").unwrap(), "xy");
+    }
+
+    /// Google answers "invalid_request: client_secret is missing" when the
+    /// Desktop-app client secret was not sent. The raw body told the user
+    /// nothing about what to fix, so the case is mapped to a named error.
+    #[test]
+    fn token_endpoint_error_names_the_missing_secret() {
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let body = r#"{"error":"invalid_request","error_description":"client_secret is missing."}"#;
+        let err = token_endpoint_error(status, body.to_string());
+        assert!(matches!(err, AuthError::MissingClientSecret));
+        assert!(err.to_string().contains("client secret is missing"));
+    }
+
+    #[test]
+    fn token_endpoint_error_names_a_rejected_client() {
+        let status = reqwest::StatusCode::UNAUTHORIZED;
+        let body = r#"{"error":"invalid_client","error_description":"Unauthorized"}"#;
+        let err = token_endpoint_error(status, body.to_string());
+        assert!(matches!(err, AuthError::InvalidClient));
+    }
+
+    #[test]
+    fn token_endpoint_error_keeps_the_raw_body_for_anything_else() {
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let err = token_endpoint_error(status, "something else".to_string());
+        match err {
+            AuthError::Http { status: s, body } => {
+                assert_eq!(s, 400);
+                assert_eq!(body, "something else");
+            }
+            other => panic!("expected the raw http error, got {other}"),
+        }
+    }
+
+    /// A missing or blank secret is refused locally, so the user is not sent
+    /// through a whole browser login that is bound to fail at the end.
+    #[test]
+    fn a_missing_secret_is_refused_before_any_request() {
+        assert!(matches!(
+            require_secret(None),
+            Err(AuthError::MissingClientSecret)
+        ));
+        assert!(matches!(
+            require_secret(Some("   ")),
+            Err(AuthError::MissingClientSecret)
+        ));
+        assert_eq!(require_secret(Some("secret")).unwrap(), "secret");
     }
 
     #[test]
