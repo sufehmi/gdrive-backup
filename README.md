@@ -7,14 +7,13 @@ Google Drive is the **source**; a folder on your disk is the **destination**. Da
 ever travels *down* (Drive → local). The app never uploads, renames, moves or deletes
 anything on Drive.
 
-Repository status: **specification + auto-update helpers + application source**. The build
-specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
+Repository status: **specification + auto-update helpers + application source**. The source
+tree is the authoritative description of the implementation.
 
 ## Contents
 
 | Path | Description |
 |---|---|
-| `PROMPT.md` | Full build specification (also usable as a prompt for a coding agent) |
 | `crates/gdrive-core/` | GUI-independent core: config, state, incremental diff, OAuth, read-only Drive client, downloader, scheduler, updater |
 | `src-tauri/` | Tauri application shell: commands, events, keyring-backed secrets, menus |
 | `ui/` | Static frontend (HTML/CSS/JS, **no bundler / no Node**) |
@@ -32,7 +31,7 @@ specification lives in [PROMPT.md](PROMPT.md); the implementation follows it.
 - **Secure token storage** — OS keychain (Windows Credential Manager / macOS Keychain /
   Linux Secret Service) via the `keyring` crate, with an encrypted-file fallback.
 - **Configurable source** — all of "My Drive", or one Drive folder (by id) including its
-  sub-folders. Shared-with-you items and shortcuts are handled explicitly (see PROMPT.md).
+  sub-folders. Shared-with-you items and shortcuts are handled explicitly.
 - **Configurable destination** — a local folder chosen with the native folder picker; the
   Drive directory tree is replicated underneath it.
 - **Configurable schedule** — manual / hourly / daily / weekly, plus "run on start";

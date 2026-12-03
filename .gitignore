@@ -21,3 +21,12 @@ secrets.toml
 # OS
 .DS_Store
 Thumbs.db
+
+# Prompt/AI documents — lokal saja, jangan pernah di-commit
+PROMPT.md
+PROMPT.txt
+PROMPT-*.md
+PROMPT_*.md
+prompt.md
+prompt*.md
+prompt*.txt
