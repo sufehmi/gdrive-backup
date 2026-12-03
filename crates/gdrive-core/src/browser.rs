@@ -339,4 +339,65 @@ mod tests {
         let l = Launcher::new("firefox", &[]);
         assert_eq!(l.describe(), "firefox");
     }
+
+    /// A launcher is really executed and receives the URL.
+    ///
+    /// This is the behaviour the "Sign in with Google" button depends on: on
+    /// Linux the system browser has to be started with the OAuth URL.
+    #[test]
+    fn open_url_really_launches_a_program_with_the_url() {
+        use std::sync::{Mutex, MutexGuard, OnceLock};
+
+        // The environment is process-wide, so only one test may change it.
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard: MutexGuard<()> = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("gdrive-browser-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("launched.txt");
+        let script = dir.join("fake-browser.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let previous = std::env::var("BROWSER").ok();
+        std::env::set_var("BROWSER", &script);
+
+        let result = open_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=test");
+
+        match previous {
+            Some(v) => std::env::set_var("BROWSER", v),
+            None => std::env::remove_var("BROWSER"),
+        }
+
+        assert!(result.is_ok(), "the launcher was not started: {result:?}");
+
+        // The launcher runs detached, so give it a moment to write the file.
+        let mut args = String::new();
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if !text.trim().is_empty() {
+                    args = text;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            args.contains("https://accounts.google.com/o/oauth2/v2/auth?client_id=test"),
+            "the launcher did not receive the URL, got: {args:?}"
+        );
+    }
 }
