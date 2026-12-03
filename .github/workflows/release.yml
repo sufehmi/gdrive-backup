@@ -117,47 +117,42 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # aarch64 Linux has no native runner, so it is built inside an emulated
-  # aarch64 container. That is slow, which is why it does not block the release.
+  # aarch64 Linux has a native hosted runner, so no emulation is needed.
   build-linux-aarch64:
     name: build linux-aarch64
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Build in emulated aarch64 container
-        uses: uraimo/run-on-arch-action@v2
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          arch: aarch64
-          distro: ubuntu_latest
-          githubToken: ${{ github.token }}
-          cachePath: target
-          run: |
-            set -eux
-            apt-get update
-            apt-get install -y \
-              libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-              librsvg2-dev patchelf libssl-dev build-essential curl wget file \
-              libxdo-dev ca-certificates lld
-            # The container image ships no Rust toolchain, so install one.
-            export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain stable --profile minimal
-            . "$CARGO_HOME/env"
-            rustc --version
-            cargo --version
-            # opt-level 2 keeps the emulated (QEMU) build within the job budget.
-            export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
-            # GNU ld segfaults under QEMU user-mode emulation; LLVM's lld works.
-            export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
-            cargo build --release -p gdrive-backup
-            mkdir -p dist
-            cp target/release/gdrive-backup dist/gdrive-backup
-            chmod 0755 dist/gdrive-backup
-            tar -czf dist/gdrive-backup-linux-aarch64.tar.gz -C dist gdrive-backup
-            rm -f dist/gdrive-backup
-            ls -la dist
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: aarch64-unknown-linux-gnu
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libssl-dev build-essential curl wget file \
+            libxdo-dev
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build
+        run: cargo tauri build --target aarch64-unknown-linux-gnu --bundles deb
+      - name: Collect assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="aarch64-unknown-linux-gnu"
+          mkdir -p dist
+          cp "target/$TARGET/release/gdrive-backup" dist/gdrive-backup
+          tar -czf dist/gdrive-backup-linux-aarch64.tar.gz -C dist gdrive-backup
+          rm -f dist/gdrive-backup
+          cp target/$TARGET/release/bundle/deb/*.deb dist/ || true
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: asset-linux-aarch64
@@ -166,10 +161,12 @@ jobs:
 
   publish:
     name: publish release
-    needs: build
+    needs: [build, build-linux-aarch64]
     if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
+      always()
+      && (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
       && !contains(github.ref_name, '-arm')
+      && needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -219,11 +216,14 @@ jobs:
             dist/*
           fail_on_unmatched_files: false
 
-  # Appends the aarch64 Linux asset once its (slow, emulated) build finishes.
+  # Appends the aarch64 Linux asset to an already published release. It does
+  # not depend on the "publish" job, which is skipped for "<version>-arm" tags.
   publish-linux-aarch64:
     name: publish linux-aarch64 asset
-    needs: [publish, build-linux-aarch64]
-    if: always() && needs.build-linux-aarch64.result == 'success'
+    needs: [build-linux-aarch64]
+    if: >-
+      contains(github.ref_name, '-arm')
+      && needs.build-linux-aarch64.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -233,14 +233,10 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="v${{ inputs.version }}"
-          else
-            TAG="${{ github.ref_name }}"
-            case "$TAG" in
-              *-arm*) TAG="${TAG%%-arm*}" ;;
-            esac
-          fi
+          TAG="${{ github.ref_name }}"
+          case "$TAG" in
+            *-arm*) TAG="${TAG%%-arm*}" ;;
+          esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
