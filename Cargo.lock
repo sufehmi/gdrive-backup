@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "gdrive-backup"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "gdrive-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

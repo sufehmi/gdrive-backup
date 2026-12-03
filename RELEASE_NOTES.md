@@ -53,7 +53,7 @@ On Debian/Ubuntu the `.deb` package is also provided. Its file name carries the
 release version, for example:
 
 ```bash
-sudo apt install ./gDrive-Backup_1.0.2_amd64.deb
+sudo apt install ./gDrive-Backup_1.0.3_amd64.deb
 ```
 
 Check the release page for the exact file name of the version you are installing
@@ -73,6 +73,16 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
+## 1.0.3
+
+### Fixed
+
+- The release page body now shows only the notes of the current release.
+  Previous releases accidentally included the full notes history, including an
+  install command that named a `.deb` file from an older version.
+- The Debian install example now uses the real `.deb` file name, which carries
+  the release version and capital letters: `gDrive-Backup_1.0.3_amd64.deb`.
+
 ## 1.0.2
 
 ### Fixed
@@ -82,8 +92,6 @@ distribution before starting the application.
   WCAG AA; it is now 6.60:1. The closed dropdown itself measures 13.92:1.
 - The `.deb` and `.msi` file names now carry the release version. They were
   still named `1.0.0` in the `1.0.1` release.
-- The release page no longer repeats the notes of older versions, so the
-  install instructions always match the assets of the current release.
 
 ## 1.0.1
 

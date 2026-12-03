@@ -6,6 +6,6 @@
 # Contoh isi minimal:
 #   1.0.0
 #
-version=1.0.2
+version=1.0.3
 released_at=2026-12-03
-notes=Perbaikan: tombol "Sign in with Google" membuka browser sistem di Linux; dropdown Settings kontras dan terbaca; nama file paket ikut versi rilis
+notes=Perbaikan: halaman rilis hanya memuat catatan versi berjalan; instruksi install sesuai aset rilis
