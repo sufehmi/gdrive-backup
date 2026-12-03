@@ -287,7 +287,7 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
         let tokens = auth::exchange_code(
             &http,
             &client_id,
-            secret.as_deref(),
+            Some(secret.as_str()),
             &redirect_uri,
             &code,
             &pkce.verifier,
