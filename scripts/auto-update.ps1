@@ -153,6 +153,17 @@ function Get-Text([string]$url) {
     }
 }
 
+function Get-File([string]$url, [string]$dest) {
+    # Invoke-WebRequest does not understand file:// URLs, so a local test
+    # asset must be copied instead. The shell helper gets this for free from
+    # curl; the Windows helper needs it explicitly.
+    if ($url -like 'file://*') {
+        Copy-Item -LiteralPath ([Uri]$url).LocalPath -Destination $dest -Force -ErrorAction Stop
+        return
+    }
+    Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 300
+}
+
 $i = 0
 while ($i -lt $ScriptArgs.Count) {
     $arg = $ScriptArgs[$i]
@@ -263,7 +274,7 @@ try {
     $archive = Join-Path $tmp 'asset.zip'
     Write-Log "mengunduh $AssetUrl"
     try {
-        Invoke-WebRequest -Uri $AssetUrl -OutFile $archive -UseBasicParsing -TimeoutSec 300
+        Get-File $AssetUrl $archive
     } catch {
         Stop-WithError "gagal mengunduh asset: $AssetUrl"
     }

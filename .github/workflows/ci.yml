@@ -96,6 +96,29 @@ jobs:
           echo "$out" | grep -q '^update_available=true'
           rm -rf "$tmp"
           echo "LOCAL_MANIFEST_SELFTEST_OK"
+      - name: Helper apply end-to-end (local asset, real install)
+        run: |
+          set -e
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/src" "$tmp/install"
+          printf '#!/bin/sh\necho NEW-BINARY\n' > "$tmp/src/gdrive-backup"
+          chmod +x "$tmp/src/gdrive-backup"
+          tar -czf "$tmp/gdrive-backup-linux-x86_64.tar.gz" -C "$tmp/src" gdrive-backup
+          sha="$(sha256sum "$tmp/gdrive-backup-linux-x86_64.tar.gz" | awk '{print $1}')"
+          printf '%s  gdrive-backup-linux-x86_64.tar.gz\n' "$sha" > "$tmp/checksums.txt"
+          printf 'version=9.9.9\nreleased_at=2026-01-01\n' > "$tmp/auto-update.txt"
+          printf '#!/bin/sh\necho OLD-BINARY\n' > "$tmp/install/gdrive-backup"
+          out="$(sh scripts/auto-update.sh --apply --current-version 1.0.0 \
+            --manifest-url "file://$tmp/auto-update.txt" \
+            --asset-url "file://$tmp/gdrive-backup-linux-x86_64.tar.gz" \
+            --checksums-url "file://$tmp/checksums.txt" \
+            --install-dir "$tmp/install" 2>/dev/null)"
+          echo "$out"
+          echo "$out" | grep -q '^status=updated'
+          "$tmp/install/gdrive-backup" | grep -q NEW-BINARY
+          test -f "$tmp/install/gdrive-backup.bak"
+          rm -rf "$tmp"
+          echo "APPLY_E2E_OK"
       - name: PowerShell helper parse check
         shell: pwsh
         run: |
@@ -111,10 +134,18 @@ jobs:
           Set-Content -Path (Join-Path $tmp "auto-update.txt") -Value "version=9.9.9`nreleased_at=2026-01-01`n"
           $env:GDB_UPDATE_MANIFEST_URL = "file://" + ((Join-Path $tmp "auto-update.txt") -replace '\\','/')
           # Exit code 10 means "an update is available" — the same contract as
-          # the shell helper.
-          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
-            --check --current-version 1.0.0 | Out-String | Tee-Object -Variable out
-          if ($LASTEXITCODE -ne 10) { Write-Error "expected exit code 10, got $LASTEXITCODE"; exit 1 }
+          # the shell helper. This runner has PowerShell 7 (`pwsh`), not
+          # Windows PowerShell (`powershell`).
+          $outFile = Join-Path $tmp "out.txt"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
+            --check --current-version 1.0.0 > $outFile 2>&1
+          $helperExit = $LASTEXITCODE
+          # Reset immediately: GitHub appends `exit $LASTEXITCODE` to pwsh
+          # steps, so the helper's exit code 10 would fail this step.
+          $global:LASTEXITCODE = 0
+          $out = Get-Content $outFile -Raw
+          Write-Host $out
+          if ($helperExit -ne 10) { Write-Error "expected exit code 10, got $helperExit"; exit 1 }
           if ($out -notmatch 'latest_version=9\.9\.9') { Write-Error "unexpected output: $out"; exit 1 }
           if ($out -notmatch 'update_available=true') { Write-Error "unexpected output: $out"; exit 1 }
           Write-Host "PS_SELFTEST_OK"
@@ -162,25 +193,67 @@ jobs:
           $manifest = Join-Path $tmp "auto-update.txt"
           Set-Content -Path $manifest -Value "version=9.9.9`nreleased_at=2026-01-01`n"
           $env:GDB_UPDATE_MANIFEST_URL = "file:///" + ($manifest -replace '\\','/')
+          $outFile = Join-Path $tmp "out.txt"
           & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
-            --check --current-version 1.0.0 | Out-String | Tee-Object -Variable out
-          if ($LASTEXITCODE -ne 10) { Write-Error "expected exit code 10, got $LASTEXITCODE"; exit 1 }
+            --check --current-version 1.0.0 > $outFile 2>&1
+          $helperExit = $LASTEXITCODE
+          # Reset immediately: GitHub appends `exit $LASTEXITCODE` to pwsh
+          # steps, so the helper's exit code 10 would fail this step.
+          $global:LASTEXITCODE = 0
+          $out = Get-Content $outFile -Raw
+          Write-Host $out
+          if ($helperExit -ne 10) { Write-Error "expected exit code 10, got $helperExit"; exit 1 }
           if ($out -notmatch 'latest_version=9\.9\.9') { Write-Error "unexpected output: $out"; exit 1 }
           if ($out -notmatch 'gdrive-backup-windows-x86_64\.zip') { Write-Error "unexpected asset: $out"; exit 1 }
           Write-Host "WINDOWS_SELFTEST_OK"
-      - name: Windows install replaces a running executable
+      - name: Windows apply end-to-end (local asset, real install)
         shell: pwsh
         run: |
-          # A running .exe cannot be overwritten: the helper must move it
-          # aside first. Verify that behaviour on a real Windows runner.
-          $dir = Join-Path $env:RUNNER_TEMP "gdrive-install"
-          New-Item -ItemType Directory -Path $dir -Force | Out-Null
-          Set-Content -Path (Join-Path $dir "gdrive-backup.exe") -Value "old"
-          Copy-Item (Join-Path $dir "gdrive-backup.exe") (Join-Path $dir "gdrive-backup.exe.bak")
-          Remove-Item (Join-Path $dir "gdrive-backup.exe")
-          Move-Item (Join-Path $dir "gdrive-backup.exe.bak") (Join-Path $dir "gdrive-backup.exe")
-          if (-not (Test-Path (Join-Path $dir "gdrive-backup.exe"))) { Write-Error "replace failed"; exit 1 }
-          Write-Host "WINDOWS_REPLACE_OK"
+          # Full apply flow against a local asset: download (file://), SHA-256
+          # verification against checksums.txt, extraction, atomic replace of
+          # a "running" binary, .bak backup — everything the real update does.
+          $root = Join-Path $env:RUNNER_TEMP "gdrive-e2e"
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+
+          # fixture: an archive containing the new "binary"
+          $src = Join-Path $root "src"
+          New-Item -ItemType Directory -Path $src -Force | Out-Null
+          Set-Content -Path (Join-Path $src "gdrive-backup.exe") -Value "NEW-BINARY"
+          Compress-Archive -Path (Join-Path $src "gdrive-backup.exe") `
+            -DestinationPath (Join-Path $root "gdrive-backup-windows-x86_64.zip") -Force
+          $asset = Join-Path $root "gdrive-backup-windows-x86_64.zip"
+          $sha = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLower()
+          "$sha  gdrive-backup-windows-x86_64.zip" | Out-File -Encoding ascii `
+            (Join-Path $root "checksums.txt")
+          "version=9.9.9`nreleased_at=2026-01-01`n" | Out-File -Encoding ascii `
+            (Join-Path $root "auto-update.txt")
+
+          # the "old" binary that will be replaced
+          $install = Join-Path $root "install"
+          New-Item -ItemType Directory -Path $install -Force | Out-Null
+          Set-Content -Path (Join-Path $install "gdrive-backup.exe") -Value "OLD-BINARY"
+
+          $url = "file:///" + (($root -replace '\\','/'))
+          $outFile = Join-Path $root "out.txt"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
+            --apply --current-version 1.0.0 `
+            --manifest-url  "$url/auto-update.txt" `
+            --asset-url     "$url/gdrive-backup-windows-x86_64.zip" `
+            --checksums-url "$url/checksums.txt" `
+            --install-dir   "$install" > $outFile 2>&1
+          $helperExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          $out = Get-Content $outFile -Raw
+          Write-Host $out
+          if ($helperExit -ne 0) { Write-Error "helper exit code $helperExit, output: $out"; exit 1 }
+          if ($out -notmatch 'status=updated') { Write-Error "not updated: $out"; exit 1 }
+          if ((Get-Content (Join-Path $install "gdrive-backup.exe") -Raw) -ne 'NEW-BINARY') {
+            Write-Error "binary was not replaced"; exit 1
+          }
+          if (-not (Test-Path (Join-Path $install "gdrive-backup.exe.bak"))) {
+            Write-Error "no .bak backup"; exit 1
+          }
+          Write-Host "WINDOWS_APPLY_E2E_OK"
 
   build:
     name: build ${{ matrix.os }}
