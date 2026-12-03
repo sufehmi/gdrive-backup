@@ -511,7 +511,9 @@ fn open_backup_folder(state: State<'_, AppState>) -> Result<(), String> {
         .ok_or_else(|| format!("folder path {} is not valid UTF-8", path.display()))?;
     // A local folder is opened in the file manager via the same detached,
     // non-blocking launcher chain (no URL handler is invoked).
-    gdrive_core::browser::open_path(url).map_err(|e| format!("cannot open {}: {e}", path.display()))
+    gdrive_core::browser::open_path(url)
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
 #[tauri::command]
@@ -528,7 +530,9 @@ fn open_source_in_drive(state: State<'_, AppState>) -> Result<(), String> {
     } else {
         "https://drive.google.com/drive/my-drive".to_string()
     };
-    gdrive_core::browser::open_url(&url).map_err(|e| format!("cannot open the browser: {e}"))
+    gdrive_core::browser::open_url(&url)
+        .map(|_| ())
+        .map_err(|e| format!("cannot open the browser: {e}"))
 }
 
 // --------------------------------------------------------------------- update
