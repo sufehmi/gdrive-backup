@@ -124,8 +124,10 @@ option, optgroup {
   font-weight: 500;
 }
 option:checked {
+  /* Dark text on the light accent: white on #4c9aff is only 2.85:1 and
+     fails WCAG AA, dark on the same accent is ~6.8:1. */
   background-color: var(--accent);
-  color: #ffffff;
+  color: #08121f;
   font-weight: 700;
 }
 optgroup { color: var(--muted); font-weight: 700; }
