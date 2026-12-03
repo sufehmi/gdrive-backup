@@ -25,7 +25,7 @@ jobs:
     name: build ${{ matrix.name }}
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
-      && !endsWith(github.ref_name, '-arm')
+      && !contains(github.ref_name, '-arm')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -169,7 +169,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.only != 'linux-aarch64')
-      && !endsWith(github.ref_name, '-arm')
+      && !contains(github.ref_name, '-arm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
