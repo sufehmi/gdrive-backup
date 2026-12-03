@@ -173,6 +173,11 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
 
     let plan = diff::build_plan(&entries, state, &options, &destination_dir);
     report.files_unchanged = plan.unchanged.len();
+    // Items whose local copy already had the right content are recorded in the
+    // state right away, so they are never downloaded again.
+    for adopted in plan.adopted.iter() {
+        state.upsert(adopted.drive_file_id.as_str(), adopted.clone());
+    }
     report.files_gone_from_drive = plan.gone_from_drive.len();
     for (id, reason) in &plan.skipped {
         log::info!("skipping {id}: {reason:?}");
@@ -366,12 +371,9 @@ async fn download_one(
     progress_state: &Arc<Mutex<ProgressState>>,
 ) -> Result<(DownloadTarget, ItemOutcome), String> {
     let exported = target.export_mime.is_some();
-    let final_path = if target.local_conflict {
-        // Never overwrite the user's local edits.
-        diff::conflict_path(destination_dir, &target.rel_path)
-    } else {
-        diff::local_path(destination_dir, &target.rel_path)
-    };
+    // The destination was already resolved by the diff: it may be a conflict name
+    // (`<name>.from-drive`) when the normal path holds a file of the user.
+    let final_path = diff::local_path(destination_dir, &target.write_rel_path);
 
     // Downloads are written to a `.part` file and renamed only after verification.
     let part_path = {
@@ -381,7 +383,8 @@ async fn download_one(
     };
 
     let drive_file = DriveFile {
-        id: target.drive_file_id.clone(),
+        // For a followed shortcut this is the id of the shortcut's target.
+        id: target.source_id.clone(),
         name: target.name.clone(),
         mime_type: target.mime_type.clone(),
         md5_checksum: target.drive_md5.clone(),
@@ -450,6 +453,9 @@ async fn download_one(
 
 /// Enumerate the configured source on Drive and turn it into relative paths.
 async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteEntry>, String> {
+    let include_shared = config.backup.include_shared_with_me;
+    let follow_shortcuts = config.backup.follow_shortcuts;
+
     match config.backup.source_mode {
         SourceMode::MyDrive => {
             let root_id = drive.root_folder_id().await.unwrap_or_default();
@@ -457,7 +463,13 @@ async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteE
                 .list_my_drive()
                 .await
                 .map_err(|e| format!("cannot list My Drive: {e}"))?;
-            Ok(entries_from_flat_listing(&files, &root_id))
+            let mut entries = Vec::new();
+            for (file, rel) in entries_from_flat_listing(&files, &root_id, include_shared) {
+                if let Some(entry) = build_entry(drive, &file, rel, follow_shortcuts).await {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
         }
         SourceMode::Folder => {
             let folder_id = config.backup.source_folder_id.trim();
@@ -475,6 +487,12 @@ async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteE
                     .await
                     .map_err(|e| format!("cannot list Drive folder {id}: {e}"))?;
                 for child in children {
+                    if child.trashed {
+                        continue;
+                    }
+                    if child.is_shared_with_me() && !include_shared {
+                        continue;
+                    }
                     let rel = if prefix.is_empty() {
                         diff::sanitize_component(&child.name)
                     } else {
@@ -482,7 +500,9 @@ async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteE
                     };
                     if child.is_folder() {
                         pending.push((child.id.clone(), rel));
-                    } else if let Some(entry) = remote_entry(child, rel) {
+                    } else if let Some(entry) =
+                        build_entry(drive, &child, rel, follow_shortcuts).await
+                    {
                         entries.push(entry);
                     }
                 }
@@ -497,7 +517,11 @@ async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteE
 /// `root_id` is the id of the source root (the "My Drive" root folder). Its own name
 /// is *not* part of the relative path — the backup root is the local destination
 /// folder, so a file directly under the Drive root lands at `<dest>/<name>`.
-fn entries_from_flat_listing(files: &[DriveFile], root_id: &str) -> Vec<RemoteEntry> {
+fn entries_from_flat_listing(
+    files: &[DriveFile],
+    root_id: &str,
+    include_shared: bool,
+) -> Vec<(DriveFile, String)> {
     let by_id: HashMap<&str, &DriveFile> = files.iter().map(|f| (f.id.as_str(), f)).collect();
     let mut paths: HashMap<&str, String> = HashMap::new();
 
@@ -545,25 +569,32 @@ fn entries_from_flat_listing(files: &[DriveFile], root_id: &str) -> Vec<RemoteEn
         if file.is_folder() || file.trashed {
             continue;
         }
+        // Items other people shared with the user are only backed up on request.
+        if file.is_shared_with_me() && !include_shared {
+            continue;
+        }
         let rel = path_for(&file.id, root_id, &by_id, &mut paths, 0);
         if rel.is_empty() {
             continue;
         }
-        if let Some(entry) = remote_entry(file.clone(), rel) {
-            out.push(entry);
-        }
+        out.push((file.clone(), rel));
     }
     out
 }
 
-/// Convert a Drive item into a [`RemoteEntry`], skipping shortcuts and folders.
-fn remote_entry(file: DriveFile, rel_path: String) -> Option<RemoteEntry> {
+/// Convert a Drive item into a [`RemoteEntry`].
+///
+/// A shortcut is only followed when `follow_shortcuts` is enabled: the copy then
+/// holds the *content of the target* while keeping the shortcut's own name and
+/// path. The target's metadata is fetched with a read-only `files.get`, so the
+/// change detection and the checksum verification stay correct.
+async fn build_entry(
+    drive: &DriveClient,
+    file: &DriveFile,
+    rel_path: String,
+    follow_shortcuts: bool,
+) -> Option<RemoteEntry> {
     if file.trashed || file.is_folder() {
-        return None;
-    }
-    // Shortcuts are not downloaded as-is: their target is what matters. They are
-    // skipped here and reported by the caller.
-    if file.is_shortcut() {
         return None;
     }
     let name = rel_path
@@ -571,8 +602,38 @@ fn remote_entry(file: DriveFile, rel_path: String) -> Option<RemoteEntry> {
         .next()
         .unwrap_or(file.name.as_str())
         .to_string();
+
+    if file.is_shortcut() {
+        if !follow_shortcuts {
+            return None;
+        }
+        let target_id = file.shortcut_target_id()?;
+        let target = match drive.get_metadata(target_id).await {
+            Ok(target) => target,
+            Err(e) => {
+                log::warn!("cannot resolve the shortcut {target_id}: {e}");
+                return None;
+            }
+        };
+        if target.trashed {
+            return None;
+        }
+        return Some(RemoteEntry {
+            drive_file_id: file.id.clone(),
+            source_id: target.id.clone(),
+            name,
+            rel_path,
+            size: target.size_bytes(),
+            modified_time: target.modified_time.clone(),
+            drive_md5: target.md5_checksum.clone(),
+            is_workspace_doc: target.is_google_native(),
+            mime_type: target.mime_type.clone(),
+        });
+    }
+
     Some(RemoteEntry {
         drive_file_id: file.id.clone(),
+        source_id: file.id.clone(),
         name,
         rel_path,
         size: file.size_bytes(),
@@ -686,15 +747,15 @@ mod tests {
             file("file-1", "a.txt", Some("dir-a"), false),
             file("file-2", "b.txt", Some("root-id"), false),
         ];
-        let entries = entries_from_flat_listing(&files, "root-id");
-        let mut paths: Vec<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
+        let entries = entries_from_flat_listing(&files, "root-id", false);
+        let mut paths: Vec<String> = entries.iter().map(|(_, rel)| rel.clone()).collect();
         paths.sort();
         // The name of the Drive root is not part of the local path.
         assert_eq!(paths, vec!["Photos/a.txt".to_string(), "b.txt".to_string()]);
     }
 
-    #[test]
-    fn shortcuts_and_trashed_items_are_not_downloaded() {
+    #[tokio::test]
+    async fn shortcuts_and_trashed_items_are_not_downloaded() {
         let mut shortcut = file("s1", "link", Some("root-id"), false);
         shortcut.mime_type = crate::SHORTCUT_MIME.into();
         let mut trashed = file("t1", "old.txt", Some("root-id"), false);
@@ -705,9 +766,21 @@ mod tests {
             trashed,
             file("f1", "keep.txt", Some("root-id"), false),
         ];
-        let entries = entries_from_flat_listing(&files, "root-id");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].rel_path, "keep.txt");
+        let entries = entries_from_flat_listing(&files, "root-id", false);
+        // The trashed item is not even part of the listing; the shortcut is, but
+        // it is never turned into a download.
+        let mut paths: Vec<String> = entries.iter().map(|(_, rel)| rel.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["keep.txt".to_string(), "link".to_string()]);
+
+        let client = DriveClient::new(reqwest::Client::new(), "test-token");
+        let mut kept = Vec::new();
+        for (file, rel) in entries {
+            if let Some(entry) = build_entry(&client, &file, rel, false).await {
+                kept.push(entry.rel_path);
+            }
+        }
+        assert_eq!(kept, vec!["keep.txt".to_string()]);
     }
 
     #[test]
@@ -716,7 +789,7 @@ mod tests {
             file("root-id", "My Drive", None, true),
             file("f1", "a:b.txt", Some("root-id"), false),
         ];
-        let entries = entries_from_flat_listing(&files, "root-id");
-        assert_eq!(entries[0].rel_path, "a_b.txt");
+        let entries = entries_from_flat_listing(&files, "root-id", false);
+        assert_eq!(entries[0].1, "a_b.txt");
     }
 }

@@ -25,6 +25,10 @@ pub struct MockItem {
     pub content: Vec<u8>,
     pub md5: Option<String>,
     pub modified_time: String,
+    /// Present only on items other people shared with the user.
+    pub shared_with_me_time: Option<String>,
+    /// Target id of a Drive shortcut.
+    pub shortcut_target: Option<String>,
 }
 
 impl MockItem {
@@ -37,6 +41,30 @@ impl MockItem {
             content: content.to_vec(),
             md5: Some(md5_hex(content)),
             modified_time: "2026-01-01T00:00:00.000Z".into(),
+            shared_with_me_time: None,
+            shortcut_target: None,
+        }
+    }
+
+    /// An item that another person shared with the user.
+    pub fn shared_file(id: &str, name: &str, parent: &str, content: &[u8]) -> Self {
+        let mut item = Self::file(id, name, parent, content);
+        item.shared_with_me_time = Some("2026-01-02T00:00:00.000Z".into());
+        item
+    }
+
+    /// A Drive shortcut pointing at another item.
+    pub fn shortcut(id: &str, name: &str, parent: &str, target: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mime_type: "application/vnd.google-apps.shortcut".into(),
+            parents: vec![parent.into()],
+            content: Vec::new(),
+            md5: None,
+            modified_time: "2026-01-01T00:00:00.000Z".into(),
+            shared_with_me_time: None,
+            shortcut_target: Some(target.into()),
         }
     }
 
@@ -49,6 +77,8 @@ impl MockItem {
             content: Vec::new(),
             md5: None,
             modified_time: "2026-01-01T00:00:00.000Z".into(),
+            shared_with_me_time: None,
+            shortcut_target: None,
         }
     }
 
@@ -61,6 +91,8 @@ impl MockItem {
             content: b"fake exported document".to_vec(),
             md5: None,
             modified_time: "2026-01-01T00:00:00.000Z".into(),
+            shared_with_me_time: None,
+            shortcut_target: None,
         }
     }
 }
@@ -327,6 +359,15 @@ fn item_json(item: &MockItem) -> serde_json::Value {
     if let Some(md5) = &item.md5 {
         map.insert("md5Checksum".into(), md5.clone().into());
         map.insert("size".into(), item.content.len().to_string().into());
+    }
+    if let Some(shared) = &item.shared_with_me_time {
+        map.insert("sharedWithMeTime".into(), shared.clone().into());
+    }
+    if let Some(target) = &item.shortcut_target {
+        map.insert(
+            "shortcutDetails".into(),
+            serde_json::json!({"targetId": target}),
+        );
     }
     serde_json::Value::Object(map)
 }

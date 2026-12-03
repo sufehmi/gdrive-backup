@@ -24,8 +24,12 @@ use crate::state::{StateEntry, StateStore};
 /// One item of the remote source tree, with its path relative to the source root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
-    /// Stable Drive file id.
+    /// Stable Drive file id. This is the **state key**, so it identifies the item
+    /// even when it is renamed on Drive.
     pub drive_file_id: String,
+    /// The Drive id whose bytes are downloaded. Equal to `drive_file_id` for normal
+    /// files; for a followed shortcut it is the id of the shortcut's target.
+    pub source_id: String,
     /// File name as shown in Drive.
     pub name: String,
     /// Path relative to the source root, `/`-separated, already sanitised.
@@ -45,18 +49,27 @@ pub struct RemoteEntry {
 /// One file that has to be downloaded in this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadTarget {
+    /// State key of the item (the shortcut id for a followed shortcut).
     pub drive_file_id: String,
+    /// The Drive id whose bytes are downloaded.
+    pub source_id: String,
     pub name: String,
-    /// Path relative to the destination folder.
+    /// Logical path relative to the destination folder, derived from the Drive
+    /// tree. This is *not* necessarily where the file is written.
     pub rel_path: String,
+    /// Path (relative to the destination folder) the copy is actually written to.
+    ///
+    /// It differs from `rel_path` when the normal destination is occupied by a
+    /// file the application does not own — the copy then goes to
+    /// `<name>.from-drive` so that nothing of the user is overwritten.
+    pub write_rel_path: String,
     pub size: u64,
     pub modified_time: Option<String>,
     pub drive_md5: Option<String>,
     pub mime_type: String,
     /// Target mime type when the item must be exported (`None` → plain download).
     pub export_mime: Option<String>,
-    /// True when the local copy was edited by the user; the download then goes to
-    /// `<name>.from-drive` so the user's work is never overwritten.
+    /// True when the copy is written next to an existing file instead of over it.
     pub local_conflict: bool,
 }
 
@@ -84,6 +97,9 @@ pub struct DownloadPlan {
     pub gone_from_drive: Vec<String>,
     /// Items skipped for a reason, with that reason.
     pub skipped: Vec<(String, SkipReason)>,
+    /// Items whose local copy already had the right content and was therefore
+    /// adopted instead of downloaded.
+    pub adopted: Vec<StateEntry>,
     /// Total number of files considered.
     pub total_files: usize,
     /// Total bytes of the files that must be downloaded.
@@ -341,9 +357,15 @@ pub fn verdict_for(entry: &RemoteEntry, previous: Option<&StateEntry>) -> Verdic
 
 /// Compare the Drive listing against the local state and build the download plan.
 ///
-/// `destination_dir` is used to detect *local conflicts*: a file that the user edited
-/// after the last run is never overwritten — the fresh copy is written next to it as
-/// `<name>.from-drive`.
+/// `destination_dir` is used to decide *where* a copy is written:
+///
+/// * the normal destination is used when it is free, or when the application owns
+///   the file that is already there (the copy it wrote in an earlier run),
+/// * otherwise the copy goes to `<name>.from-drive` (or `<name>.from-drive.N`),
+///   so **a file the application does not own is never overwritten**.
+///
+/// A local file whose content is byte-identical to the Drive item is *adopted*:
+/// it is recorded in the state without being downloaded again.
 pub fn build_plan(
     entries: &[RemoteEntry],
     state: &StateStore,
@@ -410,36 +432,162 @@ pub fn build_plan(
                 plan.unchanged.push(entry.drive_file_id.clone());
             }
             Verdict::Download => {
-                let local_conflict = match previous {
-                    Some(prev) => {
-                        let local_path = destination_dir.join(&prev.rel_path);
-                        match hash_file(&local_path) {
-                            Ok((sha256, _)) => !sha256.is_empty() && sha256 != prev.local_sha256,
-                            // A missing local file is not a conflict: it is simply
-                            // downloaded again.
-                            Err(_) => false,
-                        }
+                let destination = resolve_destination(
+                    destination_dir,
+                    previous,
+                    &rel_path,
+                    entry.drive_md5.as_deref(),
+                );
+
+                match destination {
+                    Destination::Adopted(local_sha256, local_md5) => {
+                        // The file is already there and identical: record it in the
+                        // state instead of downloading it again.
+                        plan.adopted.push(state_entry_for_entry(
+                            entry,
+                            &rel_path,
+                            local_sha256,
+                            local_md5,
+                        ));
+                        plan.unchanged.push(entry.drive_file_id.clone());
                     }
-                    None => false,
-                };
-                plan.downloads.push(DownloadTarget {
-                    drive_file_id: entry.drive_file_id.clone(),
-                    name: entry.name.clone(),
-                    rel_path,
-                    size: entry.size,
-                    modified_time: entry.modified_time.clone(),
-                    drive_md5: entry.drive_md5.clone(),
-                    mime_type: entry.mime_type.clone(),
-                    export_mime,
-                    local_conflict,
-                });
-                plan.total_bytes += entry.size;
+                    Destination::Write(write_rel_path, local_conflict) => {
+                        plan.downloads.push(DownloadTarget {
+                            drive_file_id: entry.drive_file_id.clone(),
+                            source_id: entry.source_id.clone(),
+                            name: entry.name.clone(),
+                            rel_path,
+                            write_rel_path,
+                            size: entry.size,
+                            modified_time: entry.modified_time.clone(),
+                            drive_md5: entry.drive_md5.clone(),
+                            mime_type: entry.mime_type.clone(),
+                            export_mime,
+                            local_conflict,
+                        });
+                        plan.total_bytes += entry.size;
+                    }
+                }
             }
         }
     }
 
     plan.gone_from_drive = state.gone_from_drive(&current_ids);
     plan
+}
+
+/// Where the local copy of one Drive item has to be written.
+enum Destination {
+    /// The file is already there with the right content — record it, do not copy.
+    Adopted(String, String),
+    /// Write the copy here (`local_conflict` is true when it is written next to
+    /// an existing file instead of over it).
+    Write(String, bool),
+}
+
+/// Decide where the copy of one item goes.
+///
+/// The rules, in order:
+///
+/// 1. the application owns the file at the previous path → the copy is written
+///    there (overwriting its own copy is fine),
+/// 2. the item was renamed on Drive and the new path is free → the old copy is
+///    moved along, so no duplicate is left behind,
+/// 3. the destination is occupied by a file the application does not own → the
+///    copy is written next to it as `<name>.from-drive`,
+/// 4. the destination holds a file with the same content as the Drive item → the
+///    file is adopted (no download).
+fn resolve_destination(
+    destination_dir: &Path,
+    previous: Option<&StateEntry>,
+    desired: &str,
+    drive_md5: Option<&str>,
+) -> Destination {
+    let desired_path = destination_dir.join(desired);
+    let desired_exists = desired_path.exists();
+
+    let Some(prev) = previous else {
+        // First time we see this item.
+        if !desired_exists {
+            return Destination::Write(desired.to_string(), false);
+        }
+        // Something is already there. If it is byte-identical to the Drive item
+        // we adopt it, otherwise it belongs to the user and stays untouched.
+        return match (drive_md5, hash_file(&desired_path)) {
+            (Some(expected), Ok((sha256, md5)))
+                if !expected.is_empty() && expected.eq_ignore_ascii_case(&md5) =>
+            {
+                Destination::Adopted(sha256, md5)
+            }
+            _ => Destination::Write(conflict_rel_path(destination_dir, desired, drive_md5), true),
+        };
+    };
+
+    if prev.rel_path == desired {
+        // We own this path.
+        if desired_exists {
+            match hash_file(&desired_path) {
+                Ok((sha256, _)) if sha256 == prev.local_sha256 => {
+                    // Our own copy, untouched: overwrite it with the new version.
+                    Destination::Write(desired.to_string(), false)
+                }
+                Ok(_) => {
+                    // The user edited our copy: never overwrite their work.
+                    Destination::Write(conflict_rel_path(destination_dir, desired, drive_md5), true)
+                }
+                Err(_) => Destination::Write(desired.to_string(), false),
+            }
+        } else {
+            // Our copy was deleted locally: put it back.
+            Destination::Write(desired.to_string(), false)
+        }
+    } else {
+        // The item was renamed on Drive (or our copy lives under a conflict name).
+        let owned_copy = destination_dir.join(&prev.rel_path);
+        if !desired_exists {
+            if owned_copy.exists() {
+                // Move our copy along so that no stale duplicate is left behind.
+                let _ = fs::rename(&owned_copy, &desired_path);
+            }
+            Destination::Write(desired.to_string(), false)
+        } else if owned_copy.exists() {
+            // The new name is taken by a foreign file; keep updating our own copy.
+            match hash_file(&owned_copy) {
+                Ok((sha256, _)) if sha256 == prev.local_sha256 => {
+                    Destination::Write(prev.rel_path.clone(), true)
+                }
+                _ => {
+                    Destination::Write(conflict_rel_path(destination_dir, desired, drive_md5), true)
+                }
+            }
+        } else {
+            Destination::Write(conflict_rel_path(destination_dir, desired, drive_md5), true)
+        }
+    }
+}
+
+/// The path used when the normal destination is occupied by a file the application
+/// does not own: `<name>.from-drive`, or `<name>.from-drive.N` when that name is
+/// taken as well.
+fn conflict_rel_path(destination_dir: &Path, desired: &str, drive_md5: Option<&str>) -> String {
+    for index in 0..1000 {
+        let candidate = if index == 0 {
+            format!("{desired}.from-drive")
+        } else {
+            format!("{desired}.from-drive.{index}")
+        };
+        let path = destination_dir.join(&candidate);
+        if !path.exists() {
+            return candidate;
+        }
+        // The file is ours (we wrote it in an earlier run) → it may be replaced.
+        if let (Some(expected), Ok((_, md5))) = (drive_md5, hash_file(&path)) {
+            if !expected.is_empty() && expected.eq_ignore_ascii_case(&md5) {
+                return candidate;
+            }
+        }
+    }
+    format!("{desired}.from-drive")
 }
 
 /// Which export mime type to use for a Google-native document.
@@ -463,13 +611,36 @@ pub fn state_entry_for(
 ) -> StateEntry {
     StateEntry {
         drive_file_id: target.drive_file_id.clone(),
-        rel_path: target.rel_path.clone(),
+        // The path the copy was actually written to — a conflict copy keeps its
+        // own name, so the next run updates the right file.
+        rel_path: target.write_rel_path.clone(),
         size: target.size,
         modified_time: target.modified_time.clone(),
         drive_md5: target.drive_md5.clone(),
         local_sha256,
         local_md5,
         exported,
+        downloaded_at: Some(chrono::Utc::now()),
+    }
+}
+
+/// Build the state entry for an item that was adopted (the local file already had
+/// the right content).
+pub fn state_entry_for_entry(
+    entry: &RemoteEntry,
+    rel_path: &str,
+    local_sha256: String,
+    local_md5: String,
+) -> StateEntry {
+    StateEntry {
+        drive_file_id: entry.drive_file_id.clone(),
+        rel_path: rel_path.to_string(),
+        size: entry.size,
+        modified_time: entry.modified_time.clone(),
+        drive_md5: entry.drive_md5.clone(),
+        local_sha256,
+        local_md5,
+        exported: false,
         downloaded_at: Some(chrono::Utc::now()),
     }
 }
@@ -500,6 +671,7 @@ mod tests {
     fn entry(id: &str, rel: &str, size: u64, md5: Option<&str>) -> RemoteEntry {
         RemoteEntry {
             drive_file_id: id.into(),
+            source_id: id.into(),
             name: rel.rsplit('/').next().unwrap_or(rel).into(),
             rel_path: rel.into(),
             size,
@@ -582,8 +754,10 @@ mod tests {
         let entry_obj = state_entry_for(
             &DownloadTarget {
                 drive_file_id: "id-1".into(),
+                source_id: "id-1".into(),
                 name: "a.txt".into(),
                 rel_path: "a.txt".into(),
+                write_rel_path: "a.txt".into(),
                 size: 10,
                 modified_time: None,
                 drive_md5: e.drive_md5.clone(),
@@ -710,8 +884,10 @@ mod tests {
             state_entry_for(
                 &DownloadTarget {
                     drive_file_id: "id-old".into(),
+                    source_id: "id-old".into(),
                     name: "old.txt".into(),
                     rel_path: "old.txt".into(),
+                    write_rel_path: "old.txt".into(),
                     size: 1,
                     modified_time: None,
                     drive_md5: None,
@@ -734,8 +910,10 @@ mod tests {
         let options = DiffOptions::default();
         let target = DownloadTarget {
             drive_file_id: "id-1".into(),
+            source_id: "id-1".into(),
             name: "a.txt".into(),
             rel_path: "a.txt".into(),
+            write_rel_path: "a.txt".into(),
             size: 5,
             modified_time: None,
             drive_md5: Some("m1".into()),

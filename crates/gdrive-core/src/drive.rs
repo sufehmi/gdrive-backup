@@ -24,10 +24,13 @@ use crate::auth::now_unix;
 use crate::drive_endpoints;
 
 /// Fields requested for every listed item.
-const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed,shortcutDetails)";
+///
+/// `sharedWithMeTime` is only present on items other people shared with the user,
+/// which is how the `include_shared_with_me` setting is implemented.
+const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed,shortcutDetails,sharedWithMeTime)";
 /// Fields requested for a single item.
 const ITEM_FIELDS: &str =
-    "id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed,shortcutDetails";
+    "id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed,shortcutDetails,sharedWithMeTime";
 /// Buffer used while streaming a download to disk.
 const COPY_BUFFER: usize = 256 * 1024;
 
@@ -84,6 +87,9 @@ pub struct DriveFile {
     pub trashed: bool,
     #[serde(default, rename = "shortcutDetails")]
     pub shortcut_details: Option<ShortcutDetails>,
+    /// Present only on items that other people shared with the user.
+    #[serde(default, rename = "sharedWithMeTime")]
+    pub shared_with_me_time: Option<String>,
 }
 
 impl DriveFile {
@@ -98,6 +104,28 @@ impl DriveFile {
 
     pub fn is_shortcut(&self) -> bool {
         self.mime_type == crate::SHORTCUT_MIME
+    }
+
+    /// True for items that appear in the user's "Shared with me" collection.
+    ///
+    /// The API only returns `sharedWithMeTime` for those items, so its presence is
+    /// the filter used by `backup.include_shared_with_me`.
+    pub fn is_shared_with_me(&self) -> bool {
+        self.shared_with_me_time
+            .as_deref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The id of the item a shortcut points at.
+    pub fn shortcut_target_id(&self) -> Option<&str> {
+        if !self.is_shortcut() {
+            return None;
+        }
+        self.shortcut_details
+            .as_ref()
+            .and_then(|d| d.target_id.as_deref())
+            .filter(|id| !id.trim().is_empty())
     }
 
     /// Size in bytes (Drive reports sizes as decimal strings).
