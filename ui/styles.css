@@ -1,15 +1,21 @@
 :root {
-  color-scheme: light dark;
+  /* The app is dark-only. Telling the engine that explicitly makes native
+     widgets (the <select> popup on Linux/GTK especially) render dark too —
+     with `light dark` the popup was drawn light-on-light and the selected
+     item was unreadable. */
+  color-scheme: dark;
   --bg: #10151c;
   --panel: #18202b;
   --panel-2: #1f2937;
+  --input-bg: #16202c;
   --text: #e6edf3;
-  --muted: #93a1b1;
+  --muted: #a9b7c6;
   --accent: #4c9aff;
   --accent-2: #2f7de1;
   --ok: #3fb950;
   --err: #f85149;
   --border: #2a3542;
+  --focus: #7cb8ff;
 }
 
 * { box-sizing: border-box; }
@@ -82,11 +88,47 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 12px; }
 label.inline { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
 input[type=text], input[type=password], input[type=number], input[type=time], select, textarea {
-  width: 100%; background: var(--panel-2); color: var(--text);
+  width: 100%; background: var(--input-bg); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font: inherit;
 }
 textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 label.inline input { width: auto; }
+
+input::placeholder, textarea::placeholder { color: #7d8b9a; opacity: 1; }
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 1px; border-color: var(--focus);
+}
+input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+
+/* ------------------------------------------------------------------ select
+   The native dropdown is drawn by the platform toolkit, which ignores the
+   page background on some Linux desktops. These rules make the closed control
+   and every option in the list high-contrast, so the *selected* entry is
+   always readable — and the selected row is marked explicitly. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  color: var(--text);
+  background-color: var(--input-bg);
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%23e6edf3' d='M1 1l5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding-right: 30px;
+  min-height: 34px;
+}
+select:hover { border-color: var(--accent); }
+option, optgroup {
+  background-color: var(--input-bg);
+  color: var(--text);
+  font-weight: 500;
+}
+option:checked {
+  background-color: var(--accent);
+  color: #ffffff;
+  font-weight: 700;
+}
+optgroup { color: var(--muted); font-weight: 700; }
 
 .pill {
   padding: 4px 12px; border-radius: 999px; background: var(--panel-2);

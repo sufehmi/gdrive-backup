@@ -93,7 +93,13 @@
         <div class="row">
           <button class="primary" id="btn-signin">Sign in with Google</button>
           <button class="ghost" id="btn-signout">Sign out</button>
+          <button class="ghost" id="btn-copy-auth-url" hidden>Copy sign-in link</button>
         </div>
+        <p class="message" id="auth-message"></p>
+        <p class="muted small" id="auth-link-wrap" hidden>
+          The browser did not open automatically. Open this link yourself:
+          <a id="auth-link" href="#" target="_blank" rel="noopener noreferrer">Google sign-in page</a>
+        </p>
         <p class="muted small">
           Scope: <code>drive.readonly</code> only. Google Drive is read-only for this
           app — it never creates, uploads, renames, moves or deletes anything there.

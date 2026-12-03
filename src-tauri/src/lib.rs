@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gdrive_core::auth::{self, TokenSet};
 use gdrive_core::backup::{self, ProgressEvent, RunReport};
+use gdrive_core::browser;
 use gdrive_core::config::Config;
 use gdrive_core::drive::DriveClient;
 use gdrive_core::scheduler;
@@ -134,9 +135,14 @@ async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn set_client_secret(secret: String) -> Result<(), String> {
+async fn set_client_secret(secret: String) -> Result<(), String> {
     // The client secret goes to the OS keychain, never into config.toml.
-    secrets::store_client_secret(secret.trim()).map_err(|e| e.to_string())
+    // Writing to the keychain talks to D-Bus on Linux, so it is moved off
+    // the UI thread — otherwise "Sign in" would stall before it even starts.
+    tokio::task::spawn_blocking(move || secrets::store_client_secret(secret.trim()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -160,8 +166,16 @@ pub struct AuthStatus {
 }
 
 #[tauri::command]
-fn auth_status() -> Result<AuthStatus, String> {
-    match secrets::load_tokens().map_err(|e| e.to_string())? {
+async fn auth_status() -> Result<AuthStatus, String> {
+    // The keychain backend may talk to D-Bus, so the whole read is moved off
+    // the main thread. `auth_status` is called on startup: a slow secret
+    // service must not freeze the window before it is even visible.
+    let json = tokio::task::spawn_blocking(secrets::load_tokens)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    match json {
         Some(json) => {
             let tokens: TokenSet = serde_json::from_str(&json).map_err(|e| e.to_string())?;
             let expired = tokens.is_expired(auth::now_unix());
@@ -190,7 +204,6 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
     }
 
     let client_id = config.google.client_id.clone();
-    let secret = secrets::load_client_secret().map_err(|e| e.to_string())?;
     let http = state.http.clone();
     let progress = state.progress.clone();
     let app_for_events = app.clone();
@@ -203,13 +216,33 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
         let csrf = auth::random_state();
         let url = auth::authorization_url(&client_id, &redirect_uri, &csrf, &pkce.challenge);
 
-        // Open the *system* browser, never an embedded webview.
-        open::that(&url).map_err(|e| format!("failed to open the browser: {e}"))?;
+        // Tell the UI about the URL *before* trying to open it, so the user
+        // can still copy it by hand if no browser can be launched.
+        let _ = app_for_events.emit("auth-browser-opened", url.clone());
         if let Ok(mut p) = progress.lock() {
             p.status = "Waiting for Google login in your browser…".into();
             p.message = url.clone();
         }
-        let _ = app_for_events.emit("auth-browser-opened", url.clone());
+
+        // Open the *system* browser, never an embedded webview — and *before*
+        // any keychain access, so a slow Secret Service/D-Bus can never delay
+        // the browser from appearing. The launcher is spawned detached:
+        // `xdg-open` can block until the browser exits, which would otherwise
+        // stall the sign-in flow.
+        let url_for_browser = url.clone();
+        tokio::task::spawn_blocking(move || browser::open_url(&url_for_browser))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| {
+                format!("failed to open the browser: {e}. Open the link shown in the app manually.")
+            })?;
+
+        // Only now (the browser is already on its way) is the keychain read;
+        // it is a blocking D-Bus call and is kept off the async runtime.
+        let secret = tokio::task::spawn_blocking(secrets::load_client_secret)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
 
         let params =
             tokio::task::spawn_blocking(move || server.wait_for_callback(Duration::from_secs(300)))
@@ -239,7 +272,11 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
         // Scope enforcement: only drive.readonly is acceptable.
         tokens.enforce_scope_policy().map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
-        secrets::store_tokens(&json).map_err(|e| e.to_string())?;
+        // Storing the token touches the keychain again — off the runtime.
+        tokio::task::spawn_blocking(move || secrets::store_tokens(&json))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
 
         let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
         Ok::<String, String>(drive.current_user_email().await.unwrap_or_default())
@@ -258,12 +295,19 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
 async fn sign_out(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let http = state.http.clone();
-    if let Some(json) = secrets::load_tokens().map_err(|e| e.to_string())? {
+    let json = tokio::task::spawn_blocking(secrets::load_tokens)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if let Some(json) = json {
         if let Ok(tokens) = serde_json::from_str::<TokenSet>(&json) {
             let _ = auth::revoke(&http, &tokens.access_token).await;
         }
     }
-    secrets::clear_tokens().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(secrets::clear_tokens)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let _ = app.emit("auth-changed", String::new());
     Ok(())
 }
@@ -462,7 +506,12 @@ fn open_backup_folder(state: State<'_, AppState>) -> Result<(), String> {
             path.display()
         ));
     }
-    open::that(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))
+    let url = path
+        .to_str()
+        .ok_or_else(|| format!("folder path {} is not valid UTF-8", path.display()))?;
+    // A local folder is opened in the file manager via the same detached,
+    // non-blocking launcher chain (no URL handler is invoked).
+    gdrive_core::browser::open_path(url).map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
 #[tauri::command]
@@ -479,7 +528,7 @@ fn open_source_in_drive(state: State<'_, AppState>) -> Result<(), String> {
     } else {
         "https://drive.google.com/drive/my-drive".to_string()
     };
-    open::that(url).map_err(|e| format!("cannot open the browser: {e}"))
+    gdrive_core::browser::open_url(&url).map_err(|e| format!("cannot open the browser: {e}"))
 }
 
 // --------------------------------------------------------------------- update

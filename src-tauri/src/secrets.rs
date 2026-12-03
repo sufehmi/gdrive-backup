@@ -10,12 +10,20 @@
 //! Tokens are *never* written to disk in plain text and never logged.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keyring::Entry;
 
 const SERVICE: &str = "gdrive-backup";
 const ACCOUNT: &str = "google-oauth";
 const SECRET_ACCOUNT: &str = "google-client-secret";
+
+/// How long the keychain probe may take before it is considered unavailable.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a *failed* probe is remembered before it is retried.
+const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
@@ -41,31 +49,101 @@ fn fallback_path(account: &str) -> PathBuf {
 // Keychain
 // ---------------------------------------------------------------------------
 
+/// Result of the last keychain probe, so a hanging D-Bus/Secret Service call
+/// is only attempted once per minute instead of blocking every read/write.
+static KEYCHAIN_OK: AtomicBool = AtomicBool::new(true);
+static KEYCHAIN_NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
+
 fn keychain_available() -> bool {
-    // Probe with a harmless read: `NoEntry` means the backend works.
-    match entry("__probe__") {
-        Ok(e) => matches!(e.get_password(), Ok(_) | Err(keyring::Error::NoEntry)),
-        Err(_) => false,
+    if !KEYCHAIN_OK.load(Ordering::Relaxed) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now < KEYCHAIN_NEXT_RETRY.load(Ordering::Relaxed) {
+            return false;
+        }
     }
+
+    // The probe itself is moved off-thread and given a deadline, so a hanging
+    // Secret Service / D-Bus call cannot freeze the UI. A probe that does not
+    // answer in time is treated as "no keychain" and the encrypted file
+    // fallback is used instead.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Probe with a harmless read: `NoEntry` means the backend works.
+        let ok = match entry("__probe__") {
+            Ok(e) => matches!(e.get_password(), Ok(_) | Err(keyring::Error::NoEntry)),
+            Err(_) => false,
+        };
+        let _ = tx.send(ok);
+    });
+    let ok = rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(false);
+
+    if !ok {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        KEYCHAIN_NEXT_RETRY.store(now + PROBE_RETRY_AFTER.as_secs(), Ordering::Relaxed);
+    }
+    KEYCHAIN_OK.store(ok, Ordering::Relaxed);
+    ok
+}
+
+/// Run a keychain operation with a deadline.
+///
+/// The Secret Service backend talks to D-Bus, which can block for a long time
+/// when the session bus is unavailable or the service is stuck. Every call is
+/// therefore executed on a helper thread and given a timeout; on timeout the
+/// encrypted-file fallback is used instead.
+fn bounded_keychain_call<T, F>(timeout: Duration, f: F) -> Option<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(timeout).ok()
 }
 
 /// Store a secret under `account`.
 fn store(account: &str, value: &str) -> Result<(), SecretError> {
     if keychain_available() {
-        if let Err(e) = entry(account)?.set_password(value) {
-            log::warn!("keychain write failed ({e}); using encrypted file fallback");
-            return write_fallback(account, value);
+        let value_owned = value.to_string();
+        let acct = account.to_string();
+        let value_for_call = value_owned.clone();
+        let result = bounded_keychain_call(PROBE_TIMEOUT, move || -> Result<(), SecretError> {
+            entry(&acct)?
+                .set_password(&value_for_call)
+                .map_err(SecretError::from)
+        });
+        match result {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => {
+                log::warn!("keychain write failed ({e}); using encrypted file fallback");
+            }
+            None => {
+                log::warn!("keychain write timed out; using encrypted file fallback");
+            }
         }
-        return Ok(());
+        return write_fallback(account, &value_owned);
     }
     write_fallback(account, value)
 }
 
 fn load(account: &str) -> Result<Option<String>, SecretError> {
     if keychain_available() {
-        match entry(account)?.get_password() {
-            Ok(v) => return Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => {
+        let acct = account.to_string();
+        let result =
+            bounded_keychain_call(PROBE_TIMEOUT, move || -> Result<String, SecretError> {
+                entry(&acct)?.get_password().map_err(SecretError::from)
+            });
+        match result {
+            Some(Ok(v)) => return Ok(Some(v)),
+            Some(Err(SecretError::Keyring(keyring::Error::NoEntry))) => {
                 // Perhaps it was stored by the fallback before the keychain
                 // became available.
                 if let Some(v) = read_fallback(account)? {
@@ -73,8 +151,12 @@ fn load(account: &str) -> Result<Option<String>, SecretError> {
                 }
                 return Ok(None);
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 log::warn!("keychain read failed ({e}); trying the encrypted fallback");
+                return read_fallback(account);
+            }
+            None => {
+                log::warn!("keychain read timed out; trying the encrypted fallback");
                 return read_fallback(account);
             }
         }
@@ -84,9 +166,16 @@ fn load(account: &str) -> Result<Option<String>, SecretError> {
 
 fn clear(account: &str) -> Result<(), SecretError> {
     if keychain_available() {
-        match entry(account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(e.into()),
+        let acct = account.to_string();
+        let result = bounded_keychain_call(PROBE_TIMEOUT, move || -> Result<(), SecretError> {
+            entry(&acct)?.delete_credential().map_err(SecretError::from)
+        });
+        match result {
+            Some(Ok(())) | Some(Err(SecretError::Keyring(keyring::Error::NoEntry))) => {}
+            Some(Err(e)) => return Err(e),
+            None => {
+                log::warn!("keychain delete timed out; removing the fallback file only");
+            }
         }
     }
     let path = fallback_path(account);

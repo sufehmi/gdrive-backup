@@ -135,15 +135,40 @@ $('btn-pick-dest').addEventListener('click', async () => {
 });
 
 // -------------------------------------------------------------------- auth
+// Auth feedback is shown in *both* the Settings tab (where the button lives)
+// and the Backup tab, so an error is never hidden on an inactive tab.
+function authNote(text, isError = false) {
+  toast($('auth-message'), text, isError);
+  if (isError) toast($('message'), text, true);
+}
+
 async function refreshAuth() {
-  const st = await invoke('auth_status');
-  $('account-state').textContent = st.signed_in
-    ? `Signed in · scope ${st.scope.split('/').pop()}`
-    : 'Not signed in';
-  return st;
+  try {
+    const st = await invoke('auth_status');
+    $('account-state').textContent = st.signed_in
+      ? `Signed in · scope ${st.scope.split('/').pop()}`
+      : 'Not signed in';
+    $('btn-signout').disabled = !st.signed_in;
+    return st;
+  } catch (e) {
+    $('account-state').textContent = 'Account status unavailable';
+    authNote(`Cannot read the account status: ${e}`, true);
+    throw e;
+  }
+}
+
+function resetAuthLink() {
+  $('auth-link-wrap').hidden = true;
+  $('btn-copy-auth-url').hidden = true;
+  $('auth-link').href = '#';
 }
 
 $('btn-signin').addEventListener('click', async () => {
+  const button = $('btn-signin');
+  const label = button.textContent;
+  button.disabled = true;
+  resetAuthLink();
+  authNote('Preparing Google sign-in…');
   try {
     const secret = $('client-secret').value.trim();
     if (secret) {
@@ -152,21 +177,65 @@ $('btn-signin').addEventListener('click', async () => {
     }
     const cfg = collectConfig(loadedConfig);
     await invoke('save_config', { config: cfg });
-    toast($('message'), 'Opening your browser for Google sign-in…');
+    // The command opens the system browser and then waits for the loopback
+    // callback, so the button stays disabled until the flow finishes.
+    authNote('Opening your browser for Google sign-in…');
     const email = await invoke('sign_in');
+    authNote(`Signed in as ${email || 'your Google account'}.`);
     toast($('message'), `Signed in as ${email}`);
     await refreshAuth();
   } catch (e) {
-    toast($('message'), String(e), true);
+    // The sign-in link (if any) stays visible so the user can retry by hand.
+    authNote(String(e), true);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
   }
 });
 $('btn-signout').addEventListener('click', async () => {
   try {
+    resetAuthLink();
     await invoke('sign_out');
     await refreshAuth();
-    toast($('message'), 'Signed out; stored tokens were removed from the keychain.');
+    authNote('Signed out; stored tokens were removed from the keychain.');
+    toast($('message'), 'Signed out.');
   } catch (e) {
-    toast($('message'), String(e), true);
+    authNote(String(e), true);
+  }
+});
+
+// The backend publishes the OAuth URL as soon as it exists. Show it even
+// when the browser could not be launched, so sign-in is always reachable.
+await listen('auth-browser-opened', (ev) => {
+  const url = String(ev.payload || '');
+  if (!url) return;
+  $('auth-link').href = url;
+  $('auth-link-wrap').hidden = false;
+  $('btn-copy-auth-url').hidden = false;
+  authNote('Finish the login in your browser. Waiting for Google to redirect back…');
+});
+
+// The account can change outside this window (the scheduler signs in again,
+// the token is refreshed): keep the header in sync.
+await listen('auth-changed', () => {
+  refreshAuth().catch(() => {});
+});
+
+$('btn-copy-auth-url').addEventListener('click', async () => {
+  const url = $('auth-link').href;
+  if (!url || url === '#') return;
+  try {
+    await navigator.clipboard.writeText(url);
+    authNote('Sign-in link copied to the clipboard.');
+  } catch {
+    // Clipboard permission may be denied in the webview; fall back to a
+    // selection that the user can copy with Ctrl+C / Cmd+C.
+    const range = document.createRange();
+    range.selectNodeContents($('auth-link'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    authNote('Select and copy the highlighted sign-in link.');
   }
 });
 

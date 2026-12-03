@@ -28,7 +28,6 @@ thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-open = "5"
 aes-gcm = "0.10"
 machine-uid = "0.5"
 sha2.workspace = true
