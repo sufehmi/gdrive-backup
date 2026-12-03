@@ -1,70 +1,123 @@
-//! Source scanning and incremental change detection.
+//! Change detection for a **Drive → local** backup.
 //!
-//! The scan is deliberately split in two phases so that unchanged files cost
-//! almost nothing:
+//! The remote side is the source of truth. For every item of the Drive listing we
+//! decide whether it has to be downloaded:
 //!
-//! 1. **Metadata scan** — collect `size` + `mtime` of every candidate file.
-//! 2. **Diff** — compare against the state file. Only when the metadata differs
-//!    the content hash is computed, and the file is uploaded only if the hash
-//!    really changed.
+//! 1. *fast path* — the Drive id, size and `modifiedTime` match the previous run →
+//!    **skip** (nothing is downloaded),
+//! 2. *certainty* — the `modifiedTime` moved but the Drive `md5Checksum` is unchanged
+//!    → **skip** (only metadata changed),
+//! 3. otherwise → **download**.
 //!
-//! Files that disappeared locally are reported as `missing_locally` and are
-//! **never** deleted on Drive (see the read-only access policy in the README).
+//! Items that disappeared from Drive are reported as such and their **local copy is
+//! kept** — nothing is ever deleted locally because of a remote change.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use sha2::Digest;
 
+use crate::config::{WorkspaceExport, DEFAULT_EXCLUDES};
 use crate::state::{StateEntry, StateStore};
 
-/// Metadata of a single file, collected without reading its content.
+/// One item of the remote source tree, with its path relative to the source root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileMeta {
-    pub abs_path: PathBuf,
-    /// Path relative to the backup root, always with `/` separators.
+pub struct RemoteEntry {
+    /// Stable Drive file id.
+    pub drive_file_id: String,
+    /// File name as shown in Drive.
+    pub name: String,
+    /// Path relative to the source root, `/`-separated, already sanitised.
+    pub rel_path: String,
+    /// Size in bytes (0 for Workspace documents, which have no binary size).
+    pub size: u64,
+    /// Drive `modifiedTime`.
+    pub modified_time: Option<String>,
+    /// Drive `md5Checksum` (absent for Workspace documents).
+    pub drive_md5: Option<String>,
+    /// Drive mime type.
+    pub mime_type: String,
+    /// True for Google-native documents (Docs, Sheets, Slides, Drawings, ...).
+    pub is_workspace_doc: bool,
+}
+
+/// One file that has to be downloaded in this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadTarget {
+    pub drive_file_id: String,
+    pub name: String,
+    /// Path relative to the destination folder.
     pub rel_path: String,
     pub size: u64,
-    pub mtime_unix: i64,
+    pub modified_time: Option<String>,
+    pub drive_md5: Option<String>,
+    pub mime_type: String,
+    /// Target mime type when the item must be exported (`None` → plain download).
+    pub export_mime: Option<String>,
+    /// True when the local copy was edited by the user; the download then goes to
+    /// `<name>.from-drive` so the user's work is never overwritten.
+    pub local_conflict: bool,
 }
 
-/// A file plus its content hashes.
+/// Why an item was not downloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileFingerprint {
-    pub abs_path: PathBuf,
-    pub rel_path: String,
-    pub size: u64,
-    pub mtime_unix: i64,
-    pub sha256: String,
-    pub md5: String,
+pub enum SkipReason {
+    /// Matched an exclude pattern.
+    Excluded,
+    /// Bigger than the configured limit.
+    TooLarge,
+    /// A Workspace document and exporting is disabled.
+    WorkspaceNotExported,
+    /// The Drive export of this document is not available.
+    NotExportable,
 }
 
-/// What should happen with a file during this run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileVerdict {
-    /// New or changed file — needs to be uploaded.
-    Upload,
-    /// Identical to the previous run — skipped entirely.
-    Unchanged,
-    /// Not eligible (too large, excluded, symlink, ...).
-    Skipped(String),
-}
-
-/// The result of comparing the current scan against the state file.
+/// The outcome of comparing the Drive listing against the local state.
 #[derive(Debug, Clone, Default)]
-pub struct DiffPlan {
-    /// Files that must be uploaded, in scan order.
-    pub uploads: Vec<FileFingerprint>,
-    /// Relative paths that are unchanged since the last successful upload.
+pub struct DownloadPlan {
+    /// Items that must be downloaded, in listing order.
+    pub downloads: Vec<DownloadTarget>,
+    /// Drive ids that are unchanged since the last successful download.
     pub unchanged: Vec<String>,
-    /// Files that existed in the state but are gone locally (reported only).
-    pub missing_locally: Vec<String>,
-    /// Files skipped for a reason, with that reason.
-    pub skipped: Vec<(String, String)>,
+    /// Drive ids that are no longer on Drive (their local copy is kept).
+    pub gone_from_drive: Vec<String>,
+    /// Items skipped for a reason, with that reason.
+    pub skipped: Vec<(String, SkipReason)>,
     /// Total number of files considered.
     pub total_files: usize,
-    /// Total bytes of the files that must be uploaded.
+    /// Total bytes of the files that must be downloaded.
     pub total_bytes: u64,
+}
+
+/// Options controlling the comparison.
+#[derive(Debug, Clone)]
+pub struct DiffOptions {
+    pub exclude_globs: Vec<String>,
+    /// 0 = unlimited.
+    pub max_file_size_mb: u64,
+    pub workspace_export: WorkspaceExport,
+    pub export_docs_mime: String,
+    pub export_sheets_mime: String,
+    pub export_slides_mime: String,
+    pub export_drawings_mime: String,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self {
+            exclude_globs: DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect(),
+            max_file_size_mb: 0,
+            workspace_export: WorkspaceExport::Binary,
+            export_docs_mime:
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+            export_sheets_mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                .into(),
+            export_slides_mime:
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
+            export_drawings_mime: "image/png".into(),
+        }
+    }
 }
 
 /// Compute the SHA-256 and MD5 of a file in a single read pass.
@@ -125,8 +178,6 @@ impl Pattern {
             return false;
         }
         if self.match_basename {
-            // Match against every path component so that ".git/" excludes the
-            // directory anywhere in the tree.
             return rel_path
                 .split('/')
                 .any(|comp| component_matches(&self.components[0], comp));
@@ -180,207 +231,281 @@ fn match_components(pattern: &[String], path: &[&str]) -> bool {
     component_matches(&pattern[0], path[0]) && match_components(&pattern[1..], &path[1..])
 }
 
-/// Options controlling the scan.
-#[derive(Debug, Clone, Default)]
-pub struct ScanOptions {
-    pub exclude_globs: Vec<String>,
-    pub follow_symlinks: bool,
-    /// 0 = unlimited.
-    pub max_file_size_mb: u64,
-    /// When true the *entire* content of the selected root is scanned.
-    pub include_all: bool,
+/// Characters that are illegal in a file name on Windows (and mostly harmless but
+/// confusing elsewhere).
+const ILLEGAL_CHARS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// Windows reserved device names (case-insensitive, without extension).
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Make a Drive name safe as a local file name.
+///
+/// Illegal characters are replaced by `_`, trailing dots and spaces are removed
+/// (Windows does not allow them), reserved device names get an underscore prefix and
+/// an empty name becomes `unnamed`.
+pub fn sanitize_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || ILLEGAL_CHARS.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', ' ']).trim().to_string();
+    if trimmed.is_empty() {
+        return "unnamed".into();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(&trimmed);
+    if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        return format!("_{trimmed}");
+    }
+    trimmed
 }
 
-/// Scan one backup root, returning the metadata of every eligible file.
+/// Sanitise a whole relative path, component by component.
+pub fn sanitize_rel_path(rel_path: &str) -> String {
+    rel_path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(sanitize_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Resolve name collisions between two Drive items mapping to the same local path.
 ///
-/// `root_name` is the folder name used as the first path component below the
-/// destination folder on Drive.
-pub fn scan_root(
-    root: &Path,
-    root_name: &str,
-    opts: &ScanOptions,
-) -> std::io::Result<Vec<FileMeta>> {
-    let mut out = Vec::new();
-    let patterns: Vec<Pattern> = opts
+/// The second item gets a ` (<drive id>)` suffix so both survive. The comparison is
+/// case-folded because the destination filesystem may be case-insensitive.
+pub fn unique_rel_path(
+    rel_path: &str,
+    drive_file_id: &str,
+    taken: &mut HashMap<String, String>,
+) -> String {
+    let key = rel_path.to_lowercase();
+    if let Some(existing) = taken.get(&key) {
+        if existing == drive_file_id {
+            return rel_path.to_string();
+        }
+        let (dir, name) = match rel_path.rfind('/') {
+            Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
+            None => ("", rel_path),
+        };
+        let short = &drive_file_id[..drive_file_id.len().min(8)];
+        let candidate = format!("{dir}{name} ({short})");
+        let candidate_key = candidate.to_lowercase();
+        taken.insert(candidate_key, drive_file_id.to_string());
+        return candidate;
+    }
+    taken.insert(key, drive_file_id.to_string());
+    rel_path.to_string()
+}
+
+/// Should this item be downloaded, given the previous state?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// New on Drive or changed on Drive — download it.
+    Download,
+    /// Identical to the previous run — skip entirely.
+    Unchanged,
+}
+
+/// Decide what to do with a single remote item.
+pub fn verdict_for(entry: &RemoteEntry, previous: Option<&StateEntry>) -> Verdict {
+    let previous = match previous {
+        Some(p) => p,
+        None => return Verdict::Download,
+    };
+
+    // Certainty first: the content hash decides, not the timestamp.
+    if let (Some(current_md5), Some(prev_md5)) = (&entry.drive_md5, &previous.drive_md5) {
+        if !current_md5.is_empty() && current_md5 == prev_md5 {
+            return Verdict::Unchanged;
+        }
+    } else if entry.size == previous.size
+        && entry.modified_time == previous.modified_time
+        && entry.size > 0
+    {
+        return Verdict::Unchanged;
+    }
+
+    Verdict::Download
+}
+
+/// Compare the Drive listing against the local state and build the download plan.
+///
+/// `destination_dir` is used to detect *local conflicts*: a file that the user edited
+/// after the last run is never overwritten — the fresh copy is written next to it as
+/// `<name>.from-drive`.
+pub fn build_plan(
+    entries: &[RemoteEntry],
+    state: &StateStore,
+    options: &DiffOptions,
+    destination_dir: &Path,
+) -> DownloadPlan {
+    let mut plan = DownloadPlan {
+        total_files: entries.len(),
+        ..Default::default()
+    };
+    let patterns: Vec<Pattern> = options
         .exclude_globs
         .iter()
         .map(|g| Pattern::parse(g))
         .filter(|p| !p.components.is_empty())
         .collect();
-    walk(root, root, root_name, opts, &patterns, &mut out)?;
-    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok(out)
-}
 
-fn walk(
-    _root: &Path,
-    dir: &Path,
-    prefix: &str,
-    opts: &ScanOptions,
-    patterns: &[Pattern],
-    out: &mut Vec<FileMeta>,
-) -> std::io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let mut taken: HashMap<String, String> = HashMap::new();
+    let mut current_ids: Vec<String> = Vec::with_capacity(entries.len());
+
     for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = format!("{prefix}/{name}");
+        current_ids.push(entry.drive_file_id.clone());
 
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-
-        if file_type.is_symlink() && !opts.follow_symlinks {
+        if patterns.iter().any(|p| p.matches(&entry.rel_path, false)) {
+            plan.skipped
+                .push((entry.drive_file_id.clone(), SkipReason::Excluded));
+            continue;
+        }
+        if options.max_file_size_mb > 0
+            && entry.size > options.max_file_size_mb.saturating_mul(1024 * 1024)
+        {
+            plan.skipped
+                .push((entry.drive_file_id.clone(), SkipReason::TooLarge));
             continue;
         }
 
-        let is_dir = if file_type.is_symlink() {
-            path.is_dir()
-        } else {
-            file_type.is_dir()
-        };
-
-        if patterns.iter().any(|p| p.matches(&rel, is_dir)) {
-            continue;
-        }
-
-        if is_dir {
-            walk(_root, &path, &rel, opts, patterns, out)?;
-            continue;
-        }
-
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if opts.max_file_size_mb > 0 && meta.len() > opts.max_file_size_mb * 1024 * 1024 {
-            continue;
-        }
-        let mtime_unix = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        out.push(FileMeta {
-            abs_path: path,
-            rel_path: rel,
-            size: meta.len(),
-            mtime_unix,
-        });
-    }
-    Ok(())
-}
-
-/// Decide what to do with every scanned file, given the previous state.
-///
-/// * metadata identical → `Unchanged` (no hashing, no upload)
-/// * metadata differs, hash identical → `Unchanged` (only the mtime moved)
-/// * metadata differs, hash differs → `Upload`
-pub fn diff(metas: &[FileMeta], state: &StateStore) -> DiffPlan {
-    let mut plan = DiffPlan {
-        total_files: metas.len(),
-        ..Default::default()
-    };
-    let mut seen: Vec<String> = Vec::with_capacity(metas.len());
-
-    for meta in metas {
-        seen.push(meta.rel_path.clone());
-        let previous = state.get(&meta.rel_path);
-        match previous {
-            Some(prev) if prev.size == meta.size && prev.mtime_unix == meta.mtime_unix => {
-                plan.unchanged.push(meta.rel_path.clone());
+        let export_mime = if entry.is_workspace_doc {
+            match options.workspace_export {
+                WorkspaceExport::Skip => {
+                    plan.skipped.push((
+                        entry.drive_file_id.clone(),
+                        SkipReason::WorkspaceNotExported,
+                    ));
+                    continue;
+                }
+                WorkspaceExport::Binary => match export_mime_for(&entry.mime_type, options) {
+                    Some(mime) => Some(mime),
+                    None => {
+                        plan.skipped
+                            .push((entry.drive_file_id.clone(), SkipReason::NotExportable));
+                        continue;
+                    }
+                },
             }
-            Some(prev) => {
-                // Metadata moved: hash to be sure before uploading.
-                match hash_file(&meta.abs_path) {
-                    Ok((sha256, md5)) => {
-                        if sha256 == prev.sha256 {
-                            plan.unchanged.push(meta.rel_path.clone());
-                        } else {
-                            plan.uploads.push(FileFingerprint {
-                                abs_path: meta.abs_path.clone(),
-                                rel_path: meta.rel_path.clone(),
-                                size: meta.size,
-                                mtime_unix: meta.mtime_unix,
-                                sha256,
-                                md5,
-                            });
+        } else {
+            None
+        };
+
+        let rel_path = unique_rel_path(&entry.rel_path, &entry.drive_file_id, &mut taken);
+        let previous = state.get(&entry.drive_file_id);
+
+        match verdict_for(entry, previous) {
+            Verdict::Unchanged => {
+                plan.unchanged.push(entry.drive_file_id.clone());
+            }
+            Verdict::Download => {
+                let local_conflict = match previous {
+                    Some(prev) => {
+                        let local_path = destination_dir.join(&prev.rel_path);
+                        match hash_file(&local_path) {
+                            Ok((sha256, _)) => !sha256.is_empty() && sha256 != prev.local_sha256,
+                            // A missing local file is not a conflict: it is simply
+                            // downloaded again.
+                            Err(_) => false,
                         }
                     }
-                    Err(e) => {
-                        plan.skipped.push((meta.rel_path.clone(), e.to_string()));
-                    }
-                }
+                    None => false,
+                };
+                plan.downloads.push(DownloadTarget {
+                    drive_file_id: entry.drive_file_id.clone(),
+                    name: entry.name.clone(),
+                    rel_path,
+                    size: entry.size,
+                    modified_time: entry.modified_time.clone(),
+                    drive_md5: entry.drive_md5.clone(),
+                    mime_type: entry.mime_type.clone(),
+                    export_mime,
+                    local_conflict,
+                });
+                plan.total_bytes += entry.size;
             }
-            None => match hash_file(&meta.abs_path) {
-                Ok((sha256, md5)) => plan.uploads.push(FileFingerprint {
-                    abs_path: meta.abs_path.clone(),
-                    rel_path: meta.rel_path.clone(),
-                    size: meta.size,
-                    mtime_unix: meta.mtime_unix,
-                    sha256,
-                    md5,
-                }),
-                Err(e) => {
-                    plan.skipped.push((meta.rel_path.clone(), e.to_string()));
-                }
-            },
         }
     }
 
-    plan.total_bytes = plan.uploads.iter().map(|f| f.size).sum();
-    plan.missing_locally = state.missing_from(&seen);
+    plan.gone_from_drive = state.gone_from_drive(&current_ids);
     plan
 }
 
-/// Build the state entry for a successfully uploaded file.
+/// Which export mime type to use for a Google-native document.
+pub fn export_mime_for(mime_type: &str, options: &DiffOptions) -> Option<String> {
+    Some(match mime_type {
+        "application/vnd.google-apps.document" => options.export_docs_mime.clone(),
+        "application/vnd.google-apps.spreadsheet" => options.export_sheets_mime.clone(),
+        "application/vnd.google-apps.presentation" => options.export_slides_mime.clone(),
+        "application/vnd.google-apps.drawing" => options.export_drawings_mime.clone(),
+        // Forms, Sites, Apps Script, Maps, … have no exportable binary form.
+        _ => return None,
+    })
+}
+
+/// Build the state entry for a successfully downloaded file.
 pub fn state_entry_for(
-    fingerprint: &FileFingerprint,
-    drive_file_id: String,
-    drive_md5: Option<String>,
+    target: &DownloadTarget,
+    local_sha256: String,
+    local_md5: String,
+    exported: bool,
 ) -> StateEntry {
     StateEntry {
-        size: fingerprint.size,
-        mtime_unix: fingerprint.mtime_unix,
-        sha256: fingerprint.sha256.clone(),
-        md5: fingerprint.md5.clone(),
-        drive_file_id: Some(drive_file_id),
-        drive_md5,
-        uploaded_at: Some(chrono::Utc::now()),
+        drive_file_id: target.drive_file_id.clone(),
+        rel_path: target.rel_path.clone(),
+        size: target.size,
+        modified_time: target.modified_time.clone(),
+        drive_md5: target.drive_md5.clone(),
+        local_sha256,
+        local_md5,
+        exported,
+        downloaded_at: Some(chrono::Utc::now()),
     }
 }
 
-/// Normalise a relative path so it always uses `/` and has no leading separator.
-pub fn normalise_rel(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Normal(p) => parts.push(p.to_string_lossy().to_string()),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => {}
-        }
-    }
-    parts.join("/")
+/// The local path of a downloaded item inside the destination folder.
+pub fn local_path(destination_dir: &Path, rel_path: &str) -> PathBuf {
+    destination_dir.join(rel_path)
+}
+
+/// The path used while the download is still running.
+pub fn part_path(destination_dir: &Path, rel_path: &str) -> PathBuf {
+    let mut p = local_path(destination_dir, rel_path).into_os_string();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
+/// The path used when the local copy was edited by the user.
+pub fn conflict_path(destination_dir: &Path, rel_path: &str) -> PathBuf {
+    let mut p = local_path(destination_dir, rel_path).into_os_string();
+    p.push(".from-drive");
+    PathBuf::from(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn write(path: &Path, content: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
+    fn entry(id: &str, rel: &str, size: u64, md5: Option<&str>) -> RemoteEntry {
+        RemoteEntry {
+            drive_file_id: id.into(),
+            name: rel.rsplit('/').next().unwrap_or(rel).into(),
+            rel_path: rel.into(),
+            size,
+            modified_time: Some("2026-01-01T00:00:00.000Z".into()),
+            drive_md5: md5.map(|m| m.to_string()),
+            mime_type: "application/pdf".into(),
+            is_workspace_doc: false,
+        }
     }
 
     #[test]
@@ -400,10 +525,6 @@ mod tests {
         let tmp = Pattern::parse("*.tmp");
         assert!(tmp.matches("a/b/c.tmp", false));
 
-        let nested = Pattern::parse("target/");
-        assert!(nested.matches("src/target", true));
-        assert!(!nested.matches("src/target", false));
-
         let deep = Pattern::parse("a/*/c.txt");
         assert!(deep.matches("a/b/c.txt", false));
         assert!(!deep.matches("a/b/d/c.txt", false));
@@ -414,124 +535,224 @@ mod tests {
     }
 
     #[test]
-    fn scan_respects_excludes_and_size_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        write(&root.join("a.txt"), "hello");
-        write(&root.join("sub/b.txt"), "world");
-        write(&root.join(".git/config"), "x");
-        write(&root.join("big.bin"), &"x".repeat(1024 * 1024 * 3));
-
-        let opts = ScanOptions {
-            exclude_globs: vec![".git/".into()],
-            follow_symlinks: false,
-            max_file_size_mb: 0,
-            include_all: false,
-        };
-        let files = scan_root(&root, "root", &opts).unwrap();
-        let names: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
-        // No size limit in `opts`: big.bin is included, .git/ is excluded.
-        assert_eq!(
-            names,
-            vec![
-                "root/a.txt".to_string(),
-                "root/big.bin".to_string(),
-                "root/sub/b.txt".to_string(),
-            ]
-        );
-
-        let limited = ScanOptions {
-            max_file_size_mb: 1,
-            ..opts.clone()
-        };
-        let small = scan_root(&root, "root", &limited).unwrap();
-        assert!(small.iter().all(|f| f.size < 1024 * 1024));
-        assert!(!small.iter().any(|f| f.rel_path.ends_with("big.bin")));
+    fn sanitising_removes_illegal_characters() {
+        assert_eq!(sanitize_component("a/b"), "a_b");
+        assert_eq!(sanitize_component("a:b*c?.txt"), "a_b_c_.txt");
+        assert_eq!(sanitize_component("trailing.  "), "trailing");
+        assert_eq!(sanitize_component(""), "unnamed");
+        assert_eq!(sanitize_component("CON"), "_CON");
+        assert_eq!(sanitize_component("con.txt"), "_con.txt");
     }
 
     #[test]
-    fn diff_detects_new_changed_and_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        write(&root.join("a.txt"), "hello");
-        write(&root.join("b.txt"), "world");
-        let opts = ScanOptions::default();
+    fn sanitising_a_relative_path_keeps_the_structure() {
+        assert_eq!(sanitize_rel_path("docs/a:b/c.txt"), "docs/a_b/c.txt");
+        assert_eq!(sanitize_rel_path("/docs//a/"), "docs/a");
+    }
 
-        // First run: everything is new.
-        let metas = scan_root(&root, "root", &opts).unwrap();
+    #[test]
+    fn collisions_get_a_disambiguating_suffix() {
+        let mut taken = HashMap::new();
+        assert_eq!(unique_rel_path("a.txt", "id-1", &mut taken), "a.txt");
+        assert_eq!(unique_rel_path("a.txt", "id-2", &mut taken), "a.txt (id-2)");
+        // The same id twice must not change the path.
+        assert_eq!(unique_rel_path("a.txt", "id-1", &mut taken), "a.txt");
+    }
+
+    #[test]
+    fn case_differences_are_treated_as_a_collision() {
+        let mut taken = HashMap::new();
+        assert_eq!(unique_rel_path("A.txt", "id-1", &mut taken), "A.txt");
+        assert_eq!(unique_rel_path("a.txt", "id-2", &mut taken), "a.txt (id-2)");
+    }
+
+    #[test]
+    fn verdict_skips_unchanged_and_downloads_new_or_changed() {
         let mut state = StateStore::default();
-        let plan = diff(&metas, &state);
-        assert_eq!(plan.uploads.len(), 2);
-        assert_eq!(plan.total_bytes, 10);
+        let e = entry(
+            "id-1",
+            "a.txt",
+            10,
+            Some("d41d8cd98f00b204e9800998ecf8427e"),
+        );
+        assert_eq!(verdict_for(&e, None), Verdict::Download);
 
-        // Simulate a successful upload of both files.
-        for f in &plan.uploads {
+        let entry_obj = state_entry_for(
+            &DownloadTarget {
+                drive_file_id: "id-1".into(),
+                name: "a.txt".into(),
+                rel_path: "a.txt".into(),
+                size: 10,
+                modified_time: None,
+                drive_md5: e.drive_md5.clone(),
+                mime_type: "application/pdf".into(),
+                export_mime: None,
+                local_conflict: false,
+            },
+            "a".repeat(64),
+            "b".repeat(32),
+            false,
+        );
+        state.upsert("id-1", entry_obj);
+
+        // Same md5 → unchanged even though the metadata moved.
+        let mut changed = e.clone();
+        changed.modified_time = Some("2026-02-02T00:00:00.000Z".into());
+        assert_eq!(verdict_for(&changed, state.get("id-1")), Verdict::Unchanged);
+
+        // Different md5 → download.
+        let mut changed = e.clone();
+        changed.drive_md5 = Some("0".repeat(32));
+        changed.size = 11;
+        assert_eq!(verdict_for(&changed, state.get("id-1")), Verdict::Download);
+    }
+
+    #[test]
+    fn plan_downloads_new_files_and_skips_unchanged_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = DiffOptions::default();
+        let entries = vec![
+            entry("id-1", "a.txt", 10, Some("m1")),
+            entry("id-2", "b.txt", 20, Some("m2")),
+        ];
+        let state = StateStore::default();
+
+        let plan = build_plan(&entries, &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 2);
+        assert_eq!(plan.total_bytes, 30);
+        assert_eq!(plan.unchanged.len(), 0);
+
+        // Simulate both files having been downloaded.
+        let mut state = StateStore::default();
+        for t in &plan.downloads {
             state.upsert(
-                &f.rel_path,
-                state_entry_for(f, format!("drive-{}", f.rel_path), Some(f.md5.clone())),
+                &t.drive_file_id,
+                state_entry_for(t, "a".repeat(64), "b".repeat(32), false),
             );
         }
 
-        // Second run without changes: nothing to upload.
-        let metas = scan_root(&root, "root", &opts).unwrap();
-        let plan = diff(&metas, &state);
-        assert_eq!(
-            plan.uploads.len(),
-            0,
-            "unchanged files must not be re-uploaded"
-        );
+        // Second run without changes on Drive: nothing to download.
+        let plan = build_plan(&entries, &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 0);
         assert_eq!(plan.unchanged.len(), 2);
 
-        // Third run: one file changed -> exactly one upload.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        write(&root.join("b.txt"), "world changed");
-        let metas = scan_root(&root, "root", &opts).unwrap();
-        let plan = diff(&metas, &state);
-        assert_eq!(plan.uploads.len(), 1);
-        assert_eq!(plan.uploads[0].rel_path, "root/b.txt");
+        // Third run: one file changed → exactly one download.
+        let mut changed = entries.clone();
+        changed[1].drive_md5 = Some("m2-new".into());
+        changed[1].size = 21;
+        let plan = build_plan(&changed, &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 1);
+        assert_eq!(plan.downloads[0].drive_file_id, "id-2");
     }
 
     #[test]
-    fn touch_without_content_change_is_not_reuploaded() {
+    fn excluded_and_oversized_items_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        write(&root.join("a.txt"), "same");
-        let opts = ScanOptions::default();
+        let options = DiffOptions {
+            exclude_globs: vec!["*.tmp".into()],
+            max_file_size_mb: 1,
+            ..Default::default()
+        };
+        let entries = vec![
+            entry("id-1", "a.tmp", 1, None),
+            entry("id-2", "big.bin", 3 * 1024 * 1024, None),
+            entry("id-3", "c.txt", 10, None),
+        ];
+        let state = StateStore::default();
+        let plan = build_plan(&entries, &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 1);
+        assert_eq!(plan.downloads[0].drive_file_id, "id-3");
+        assert_eq!(plan.skipped.len(), 2);
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|(_, r)| matches!(r, SkipReason::Excluded)));
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|(_, r)| matches!(r, SkipReason::TooLarge)));
+    }
 
-        let metas = scan_root(&root, "root", &opts).unwrap();
-        let mut state = StateStore::default();
-        for f in diff(&metas, &state).uploads {
-            state.upsert(&f.rel_path, state_entry_for(&f, "id".into(), None));
-        }
+    #[test]
+    fn workspace_documents_are_exported_or_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = entry("id-doc", "Doc", 0, None);
+        doc.mime_type = "application/vnd.google-apps.document".into();
+        doc.is_workspace_doc = true;
 
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        write(&root.join("a.txt"), "same"); // identical content, new mtime
-        let metas = scan_root(&root, "root", &opts).unwrap();
-        let plan = diff(&metas, &state);
+        let mut options = DiffOptions::default();
+        let state = StateStore::default();
+        let plan = build_plan(&[doc.clone()], &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 1);
         assert_eq!(
-            plan.uploads.len(),
-            0,
-            "mtime-only change must not trigger an upload"
+            plan.downloads[0].export_mime.as_deref(),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
         );
+
+        options.workspace_export = WorkspaceExport::Skip;
+        let plan = build_plan(&[doc], &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 0);
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|(_, r)| matches!(r, SkipReason::WorkspaceNotExported)));
     }
 
     #[test]
-    fn deleted_local_file_is_reported_not_deleted() {
+    fn items_gone_from_drive_are_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        write(&root.join("a.txt"), "hello");
-        write(&root.join("gone.txt"), "bye");
-        let opts = ScanOptions::default();
-
+        let options = DiffOptions::default();
         let mut state = StateStore::default();
-        for f in diff(&scan_root(&root, "root", &opts).unwrap(), &state).uploads {
-            state.upsert(&f.rel_path, state_entry_for(&f, "id".into(), None));
-        }
+        state.upsert(
+            "id-old",
+            state_entry_for(
+                &DownloadTarget {
+                    drive_file_id: "id-old".into(),
+                    name: "old.txt".into(),
+                    rel_path: "old.txt".into(),
+                    size: 1,
+                    modified_time: None,
+                    drive_md5: None,
+                    mime_type: "text/plain".into(),
+                    export_mime: None,
+                    local_conflict: false,
+                },
+                "a".repeat(64),
+                "b".repeat(32),
+                false,
+            ),
+        );
+        let plan = build_plan(&[], &state, &options, dir.path());
+        assert_eq!(plan.gone_from_drive, vec!["id-old".to_string()]);
+    }
 
-        fs::remove_file(root.join("gone.txt")).unwrap();
-        let plan = diff(&scan_root(&root, "root", &opts).unwrap(), &state);
-        assert_eq!(plan.missing_locally, vec!["root/gone.txt".to_string()]);
-        assert_eq!(plan.uploads.len(), 0);
+    #[test]
+    fn a_locally_edited_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = DiffOptions::default();
+        let target = DownloadTarget {
+            drive_file_id: "id-1".into(),
+            name: "a.txt".into(),
+            rel_path: "a.txt".into(),
+            size: 5,
+            modified_time: None,
+            drive_md5: Some("m1".into()),
+            mime_type: "text/plain".into(),
+            export_mime: None,
+            local_conflict: false,
+        };
+        let mut state = StateStore::default();
+        state.upsert(
+            "id-1",
+            state_entry_for(&target, "a".repeat(64), "b".repeat(32), false),
+        );
+        // The user changed the local copy.
+        fs::write(dir.path().join("a.txt"), "edited by the user").unwrap();
+
+        let entries = vec![entry("id-1", "a.txt", 6, Some("m2"))];
+        let plan = build_plan(&entries, &state, &options, dir.path());
+        assert_eq!(plan.downloads.len(), 1);
+        assert!(plan.downloads[0].local_conflict);
     }
 
     #[test]
@@ -545,5 +766,18 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(md5, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn part_and_conflict_paths_live_next_to_the_target() {
+        let base = Path::new("/data");
+        assert_eq!(
+            part_path(base, "a/b.txt"),
+            PathBuf::from("/data/a/b.txt.part")
+        );
+        assert_eq!(
+            conflict_path(base, "a/b.txt"),
+            PathBuf::from("/data/a/b.txt.from-drive")
+        );
     }
 }

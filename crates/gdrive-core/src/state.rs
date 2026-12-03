@@ -1,7 +1,11 @@
 //! Persistent per-file state used to detect changes between backup runs.
 //!
-//! The state file is what makes uploads *incremental*: a file whose fingerprint
-//! matches the previous run is skipped entirely.
+//! The state file is what makes downloads *incremental*: an item whose Drive
+//! metadata matches the previous run is skipped entirely.
+//!
+//! **Keying**: entries are keyed by the Drive **file id**, not by the local path.
+//! Drive ids are stable across renames, so a file that is renamed on Drive is
+//! recognised as the same file instead of being downloaded twice under two names.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,23 +27,29 @@ pub enum StateError {
     Parse(#[from] serde_json::Error),
 }
 
-/// Information remembered about a single backed-up file.
+/// Information remembered about a single backed-up Drive item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateEntry {
-    /// Size in bytes at the time of the last successful upload.
+    /// Drive file id (also the key of the map).
+    pub drive_file_id: String,
+    /// Path of the local copy, relative to the destination folder.
+    pub rel_path: String,
+    /// Size in bytes as reported by Drive at the time of the last download.
     pub size: u64,
-    /// Modification time (unix seconds) at the time of the last successful upload.
-    pub mtime_unix: i64,
-    pub sha256: String,
-    pub md5: String,
-    /// Drive file id assigned when this file was uploaded (always app-created).
-    pub drive_file_id: Option<String>,
-    /// `md5Checksum` reported by Drive after upload — used for verification.
+    /// Drive `modifiedTime` at the time of the last download.
+    pub modified_time: Option<String>,
+    /// `md5Checksum` reported by Drive (absent for Workspace exports).
     pub drive_md5: Option<String>,
-    pub uploaded_at: Option<DateTime<Utc>>,
+    /// SHA-256 of the local file as written by us.
+    pub local_sha256: String,
+    /// MD5 of the local file as written by us.
+    pub local_md5: String,
+    /// True when the local copy was produced by `files.export` rather than `alt=media`.
+    pub exported: bool,
+    pub downloaded_at: Option<DateTime<Utc>>,
 }
 
-/// Keyed by the stable relative path of the file within its backup root.
+/// Keyed by the Drive file id.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StateStore {
     #[serde(default)]
@@ -97,12 +107,12 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn get(&self, rel_path: &str) -> Option<&StateEntry> {
-        self.entries.get(rel_path)
+    pub fn get(&self, drive_file_id: &str) -> Option<&StateEntry> {
+        self.entries.get(drive_file_id)
     }
 
-    pub fn upsert(&mut self, rel_path: &str, entry: StateEntry) {
-        self.entries.insert(rel_path.to_string(), entry);
+    pub fn upsert(&mut self, drive_file_id: &str, entry: StateEntry) {
+        self.entries.insert(drive_file_id.to_string(), entry);
     }
 
     pub fn len(&self) -> usize {
@@ -113,14 +123,21 @@ impl StateStore {
         self.entries.is_empty()
     }
 
-    /// Keys that exist in the state but not in the current scan. These are reported
-    /// as "missing locally" and are **never** deleted on Drive.
-    pub fn missing_from(&self, current: &[String]) -> Vec<String> {
+    /// Entries whose Drive id is no longer present in the current listing.
+    ///
+    /// These are reported as "no longer on Drive" and their **local copy is kept**.
+    /// The caller decides when to drop the entry from the state.
+    pub fn gone_from_drive(&self, current_ids: &[String]) -> Vec<String> {
         self.entries
             .keys()
-            .filter(|k| !current.contains(k))
+            .filter(|id| !current_ids.iter().any(|c| c == *id))
             .cloned()
             .collect()
+    }
+
+    /// Drop a single entry (used for items that disappeared from Drive).
+    pub fn remove(&mut self, drive_file_id: &str) -> Option<StateEntry> {
+        self.entries.remove(drive_file_id)
     }
 }
 
@@ -128,15 +145,17 @@ impl StateStore {
 mod tests {
     use super::*;
 
-    fn entry(size: u64) -> StateEntry {
+    fn entry(id: &str, rel: &str, size: u64) -> StateEntry {
         StateEntry {
+            drive_file_id: id.into(),
+            rel_path: rel.into(),
             size,
-            mtime_unix: 1_700_000_000,
-            sha256: "a".repeat(64),
-            md5: "b".repeat(32),
-            drive_file_id: Some("drive-id-1".into()),
+            modified_time: Some("2026-01-01T00:00:00.000Z".into()),
             drive_md5: Some("b".repeat(32)),
-            uploaded_at: None,
+            local_sha256: "a".repeat(64),
+            local_md5: "b".repeat(32),
+            exported: false,
+            downloaded_at: None,
         }
     }
 
@@ -148,32 +167,32 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_and_upsert() {
+    fn roundtrip_and_upsert_by_drive_id() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let mut store = StateStore::load(&path).unwrap();
-        store.upsert("docs/a.txt", entry(10));
-        store.upsert("docs/b.txt", entry(20));
+        store.upsert("id-1", entry("id-1", "docs/a.txt", 10));
+        store.upsert("id-2", entry("id-2", "docs/b.txt", 20));
         store.save().unwrap();
 
         let reloaded = StateStore::load(&path).unwrap();
         assert_eq!(reloaded.len(), 2);
-        assert_eq!(reloaded.get("docs/a.txt").unwrap().size, 10);
-        assert_eq!(
-            reloaded.get("docs/b.txt").unwrap().drive_file_id.as_deref(),
-            Some("drive-id-1")
-        );
+        assert_eq!(reloaded.get("id-1").unwrap().size, 10);
+        assert_eq!(reloaded.get("id-2").unwrap().rel_path, "docs/b.txt");
     }
 
     #[test]
-    fn missing_locally_is_reported_not_deleted() {
+    fn gone_from_drive_is_reported_not_deleted_locally() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::load(&dir.path().join("state.json")).unwrap();
-        store.upsert("a", entry(1));
-        store.upsert("b", entry(2));
-        let current = vec!["a".to_string()];
-        assert_eq!(store.missing_from(&current), vec!["b".to_string()]);
-        // state must be untouched: nothing is ever removed automatically.
+        store.upsert("id-1", entry("id-1", "a", 1));
+        store.upsert("id-2", entry("id-2", "b", 2));
+        let current = vec!["id-1".to_string()];
+        assert_eq!(store.gone_from_drive(&current), vec!["id-2".to_string()]);
+        // The state itself is untouched by the query.
         assert_eq!(store.len(), 2);
+        // Dropping the entry is an explicit action; the local file is never removed.
+        assert!(store.remove("id-2").is_some());
+        assert_eq!(store.len(), 1);
     }
 }

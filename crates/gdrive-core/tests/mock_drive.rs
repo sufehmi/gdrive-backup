@@ -1,280 +1,195 @@
-//! End-to-end test of the Drive client against a local mock Drive server.
+//! End-to-end test of the read-only Drive client against a local mock Drive server.
 //!
-//! Nothing here touches the real Google Drive: a tiny HTTP server stands in for
-//! the API and records every request, so the test can prove that
+//! Nothing here touches the real Google Drive: a tiny HTTP server stands in for the
+//! API and records every request, so the test can prove that
 //!
-//! * folders are resolved (read) and created when missing,
-//! * a file is uploaded with the resumable protocol and the MD5 is verified,
-//! * the client never issues a destructive request.
+//! * the source tree is listed (with pagination),
+//! * a file is downloaded and its MD5 verified,
+//! * a download resumes from a `.part` file using a `Range` request,
+//! * a Workspace document is exported,
+//! * the client **never** issues anything other than a `GET`.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::thread;
+mod common;
 
-use gdrive_core::drive::DriveClient;
+use common::{md5_hex, MockDrive, MockItem};
+use gdrive_core::drive::{DriveClient, DriveError};
 
-/// A request captured by the mock server.
-#[derive(Debug, Clone)]
-struct Captured {
-    method: String,
-    path: String,
-    #[allow(dead_code)]
-    body: Vec<u8>,
-}
-
-/// The behaviour the mock server should answer with.
-#[derive(Clone)]
-struct MockConfig {
-    port: u16,
-    /// Existing children returned by the metadata list endpoint:
-    /// (id, name, mimeType).
-    children: Vec<(String, String, String)>,
-    /// MD5 the mock reports for the uploaded file.
-    upload_md5: String,
-}
-
-struct MockServer {
-    port: u16,
-    requests: Arc<Mutex<Vec<Captured>>>,
-}
-
-fn start_mock(config: MockConfig) -> MockServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
-    let port = listener.local_addr().expect("addr").port();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let sink = requests.clone();
-    let config = MockConfig { port, ..config };
-
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let config = config.clone();
-            let sink = sink.clone();
-            thread::spawn(move || handle(stream, &config, &sink));
-        }
-    });
-
-    MockServer { port, requests }
-}
-
-fn handle(mut stream: TcpStream, config: &MockConfig, sink: &Arc<Mutex<Vec<Captured>>>) {
-    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.trim().is_empty() {
-        return;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let line = line.trim_end().to_string();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let mut body = Vec::new();
-    if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        body.resize(len, 0);
-        let _ = reader.read_exact(&mut body);
-    }
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.clone(), String::new()),
-    };
-
-    sink.lock().unwrap().push(Captured {
-        method: method.clone(),
-        path: path.clone(),
-        body: body.clone(),
-    });
-
-    // --- routing ---------------------------------------------------------
-    if method == "GET" && path.ends_with("/files") {
-        // Metadata list: honour the `name='…'` filter like the real API does.
-        let decoded = gdrive_core::auth::urldecode(&query);
-        let wanted = decoded
-            .split("name='")
-            .nth(1)
-            .and_then(|rest| rest.split('\'').next())
-            .map(|s| s.to_string());
-        let files: Vec<serde_json::Value> = config
-            .children
-            .iter()
-            .filter(|(_, name, _)| match &wanted {
-                Some(w) => w == name,
-                None => true,
-            })
-            .map(|(id, name, mime)| {
-                serde_json::json!({
-                    "id": id, "name": name, "mimeType": mime, "parents": ["root"]
-                })
-            })
-            .collect();
-        respond(
-            &mut stream,
-            json_response(200, &serde_json::json!({"files": files})),
-        );
-        return;
-    }
-
-    if method == "POST" && path.ends_with("/upload/drive/v3/files") {
-        let location = format!("http://127.0.0.1:{}/session", config.port);
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.flush();
-        return;
-    }
-
-    if method == "POST" && path.ends_with("/files") {
-        // Folder creation.
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
-        let name = parsed
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("folder")
-            .to_string();
-        respond(
-            &mut stream,
-            json_response(
-                200,
-                &serde_json::json!({
-                    "id": format!("folder-{name}"),
-                    "name": name,
-                    "mimeType": "application/vnd.google-apps.folder",
-                    "parents": ["root"]
-                }),
-            ),
-        );
-        return;
-    }
-
-    if method == "PUT" && path == "/session" {
-        respond(
-            &mut stream,
-            json_response(
-                200,
-                &serde_json::json!({
-                    "id": "file-1",
-                    "name": "file.txt",
-                    "md5Checksum": config.upload_md5,
-                }),
-            ),
-        );
-        return;
-    }
-
-    respond(
-        &mut stream,
-        json_response(404, &serde_json::json!({"error": "not found"})),
-    );
-}
-
-fn respond(stream: &mut TcpStream, response: String) {
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
-}
-
-fn json_response(status: u16, body: &serde_json::Value) -> String {
-    let payload = body.to_string();
-    let reason = match status {
-        200 => "OK",
-        404 => "Not Found",
-        _ => "Error",
-    };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    )
-}
-
-fn md5_hex(bytes: &[u8]) -> String {
-    use md5::Digest as _;
-    let digest = md5::Md5::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+fn client_for(mock: &MockDrive) -> DriveClient {
+    DriveClient::new(reqwest::Client::new(), "test-token")
+        .with_base_urls(&mock.api_base(), &mock.about_base())
 }
 
 #[tokio::test]
-async fn uploads_through_a_mock_drive_without_destructive_calls() {
+async fn downloads_through_a_mock_drive_with_get_requests_only() {
     let content = b"hello incremental backup";
-    let md5 = md5_hex(content);
+    let mock = MockDrive::start(vec![
+        MockItem::folder("root", "My Drive", "root"),
+        MockItem::file("f1", "file.txt", "root", content),
+    ]);
+    let client = client_for(&mock);
+
+    // Listing returns the file with its metadata.
+    let files = client.list_my_drive().await.expect("list");
+    assert!(files.iter().any(|f| f.id == "f1"));
+    let file = files.iter().find(|f| f.id == "f1").unwrap();
+    assert_eq!(file.size_bytes(), content.len() as u64);
+    assert_eq!(
+        file.md5_checksum.as_deref(),
+        Some(md5_hex(content).as_str())
+    );
 
     let dir = tempfile::tempdir().expect("tmpdir");
-    let file = dir.path().join("file.txt");
-    std::fs::write(&file, content).expect("write file");
-
-    let server = start_mock(MockConfig {
-        port: 0,
-        children: vec![(
-            "existing-folder".into(),
-            "docs".into(),
-            "application/vnd.google-apps.folder".into(),
-        )],
-        upload_md5: md5.clone(),
-    });
-
-    let api_base = format!("http://127.0.0.1:{}/drive/v3/files", server.port);
-    let upload_base = format!("http://127.0.0.1:{}/upload/drive/v3/files", server.port);
-
-    let http = reqwest::Client::new();
-    let client = DriveClient::new(http, "test-token").with_base_urls(&api_base, &upload_base);
-
-    // An existing folder is reused, never re-created.
-    let mut cache = Default::default();
-    let parent = client
-        .ensure_folder_path("root", "docs", &mut cache)
+    let part = dir.path().join("file.txt.part");
+    let outcome = client
+        .download_file(file, &part, |_| {})
         .await
-        .expect("resolve folder");
-    assert_eq!(parent, "existing-folder");
+        .expect("download");
+    assert_eq!(outcome.bytes, content.len() as u64);
+    assert_eq!(outcome.local_md5, md5_hex(content));
+    assert_eq!(std::fs::read(&part).unwrap(), content);
 
-    // A missing folder is created.
-    let created = client
-        .ensure_folder_path("root", "new-folder", &mut cache)
-        .await
-        .expect("create folder");
-    assert_eq!(created, "folder-new-folder");
+    // The about endpoint is read-only as well.
+    assert_eq!(
+        client.current_user_email().await.unwrap(),
+        "mock@example.com"
+    );
+
+    // No request other than GET may ever be sent.
+    for req in mock.captured() {
+        assert_eq!(
+            req.method, "GET",
+            "non-GET request: {} {}",
+            req.method, req.path
+        );
+        assert!(!req.path.contains("trash"));
+        assert!(!req.path.contains("delete"));
+        assert!(!req.path.contains("upload"));
+    }
+}
+
+#[tokio::test]
+async fn a_download_resumes_from_the_existing_partial_file() {
+    let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mock = MockDrive::start(vec![MockItem::file("f1", "big.bin", "root", content)]);
+    let client = client_for(&mock);
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let part = dir.path().join("big.bin.part");
+    // Simulate an interrupted download: the first 10 bytes are already on disk.
+    std::fs::write(&part, &content[..10]).unwrap();
+
+    let files = client.list_my_drive().await.expect("list");
+    let file = files.iter().find(|f| f.id == "f1").unwrap().clone();
 
     let outcome = client
-        .upload_file(&file, "file.txt", &parent, |_| {})
+        .download_file(&file, &part, |_| {})
         .await
-        .expect("upload");
-    assert_eq!(outcome.file_id, "file-1");
+        .expect("resumed download");
     assert_eq!(outcome.bytes, content.len() as u64);
-    assert_eq!(outcome.drive_md5.as_deref(), Some(md5.as_str()));
+    assert_eq!(outcome.local_md5, md5_hex(content));
+    assert_eq!(
+        std::fs::read(&part).unwrap(),
+        content,
+        "the resumed file must be byte-identical"
+    );
+}
 
-    let captured = server.requests.lock().unwrap().clone();
-    assert!(!captured.is_empty(), "the mock server saw no request");
-    for req in &captured {
-        assert_ne!(
-            req.method, "DELETE",
-            "the client must never delete anything"
-        );
-        assert_ne!(
-            req.method, "PATCH",
-            "the client must never patch existing files"
-        );
-        assert!(
-            !req.path.contains("trash") && !req.path.contains("delete"),
-            "destructive endpoint called: {}",
-            req.path
-        );
+#[tokio::test]
+async fn a_checksum_mismatch_is_reported() {
+    let content = b"real content";
+    let mut item = MockItem::file("f1", "file.txt", "root", content);
+    // The server claims a different checksum than the content it serves.
+    item.md5 = Some("0".repeat(32));
+    let mock = MockDrive::start(vec![item]);
+    let client = client_for(&mock);
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let files = client.list_my_drive().await.unwrap();
+    let file = files.iter().find(|f| f.id == "f1").unwrap().clone();
+    let result = client
+        .download_file(&file, &dir.path().join("x.part"), |_| {})
+        .await;
+    assert!(
+        matches!(result, Err(DriveError::ChecksumMismatch { .. })),
+        "expected a checksum mismatch, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_documents_are_exported() {
+    let mock = MockDrive::start(vec![MockItem::google_doc("d1", "Doc", "root")]);
+    let client = client_for(&mock);
+    let files = client.list_my_drive().await.unwrap();
+    let doc = files.iter().find(|f| f.id == "d1").unwrap().clone();
+    assert!(doc.is_google_native());
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let part = dir.path().join("Doc.docx.part");
+    let outcome = client
+        .export_file(
+            &doc,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            &part,
+            |_| {},
+        )
+        .await
+        .expect("export");
+    assert_eq!(outcome.bytes, b"fake exported document".len() as u64);
+    assert_eq!(std::fs::read(&part).unwrap(), b"fake exported document");
+}
+
+#[tokio::test]
+async fn a_missing_file_is_a_clear_error() {
+    let mock = MockDrive::start(vec![]);
+    let client = client_for(&mock);
+    let result = client.get_metadata("does-not-exist").await;
+    assert!(matches!(result, Err(DriveError::NotFound { .. })));
+}
+
+/// Regression guard: nothing that talks to Drive may call a Drive write endpoint.
+///
+/// `auth.rs` is deliberately *not* scanned here: exchanging/refreshing an OAuth token
+/// and revoking it are POSTs to `accounts.google.com` / `oauth2.googleapis.com`, which
+/// are authentication endpoints, not Drive writes. Drive access is restricted to
+/// `drive.rs` and `backup.rs`.
+#[test]
+fn no_write_endpoint_is_referenced_anywhere_in_the_core() {
+    let modules = [
+        include_str!("../src/drive.rs"),
+        include_str!("../src/backup.rs"),
+    ];
+    for source in modules {
+        // Only the implementation is scanned: the in-file unit tests legitimately
+        // name the forbidden strings as part of the policy guard.
+        let implementation = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let code: String = implementation
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "upload/drive/v3",
+            "uploadType=resumable",
+            "Method::DELETE",
+            "Method::PATCH",
+            ".post(",
+            ".put(",
+            ".patch(",
+            ".delete(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "forbidden Drive write primitive found: {forbidden}"
+            );
+        }
     }
+}
+
+/// The whole core never treats a Drive delete as a local delete.
+#[test]
+fn the_scope_constant_is_readonly() {
+    assert_eq!(
+        gdrive_core::DRIVE_SCOPE,
+        "https://www.googleapis.com/auth/drive.readonly"
+    );
 }

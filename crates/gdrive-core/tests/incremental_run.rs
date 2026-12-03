@@ -2,174 +2,38 @@
 //!
 //! Three runs are performed:
 //!
-//! 1. the first run uploads every file,
-//! 2. the second run uploads nothing (state was saved),
-//! 3. after changing one file, only that file is uploaded again.
+//! 1. the first run **downloads** every file from Drive into the local folder,
+//! 2. the second run downloads nothing (the state was saved),
+//! 3. after changing one file on Drive, only that file is downloaded again.
 //!
-//! The mock server computes the MD5 of what it receives, so the client's
-//! checksum verification is exercised with real content.
+//! The mock server refuses every non-`GET` request, so a passing test also proves
+//! that the backup never writes to Google Drive.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+mod common;
 
-use gdrive_core::backup::{run_pass, RunRequest};
-use gdrive_core::config::{BackupConfig, Config, ScheduleConfig};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use common::{MockDrive, MockItem};
+use gdrive_core::backup::{run_pass, RunReport, RunRequest};
+use gdrive_core::config::{BackupConfig, Config, ScheduleConfig, SourceMode};
 use gdrive_core::drive::DriveClient;
 use gdrive_core::state::StateStore;
 
-#[derive(Clone)]
-struct Captured {
-    method: String,
-    path: String,
-}
-
-struct Mock {
-    port: u16,
-    requests: Arc<Mutex<Vec<Captured>>>,
-    counter: Arc<AtomicUsize>,
-}
-
-fn start_mock() -> Mock {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let requests: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
-    let counter = Arc::new(AtomicUsize::new(0));
-
-    let sink = requests.clone();
-    let ids = counter.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let sink = sink.clone();
-            let ids = ids.clone();
-            thread::spawn(move || handle(stream, &sink, &ids, port));
-        }
-    });
-
-    Mock {
-        port,
-        requests,
-        counter,
-    }
-}
-
-fn handle(
-    mut stream: TcpStream,
-    sink: &Arc<Mutex<Vec<Captured>>>,
-    ids: &Arc<AtomicUsize>,
-    port: u16,
-) {
-    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let path = target.split('?').next().unwrap_or("/").to_string();
-
-    let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    let mut body = Vec::new();
-    if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        body.resize(len, 0);
-        let _ = reader.read_exact(&mut body);
-    }
-
-    sink.lock().unwrap().push(Captured {
-        method: method.clone(),
-        path: path.clone(),
-    });
-
-    if method == "GET" {
-        // No existing children: every folder must be created.
-        return respond(&mut stream, &serde_json::json!({"files": []}));
-    }
-    if method == "POST" && path.starts_with("/upload/") {
-        let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nLocation: http://127.0.0.1:{port}/session/{id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(head.as_bytes());
-        return;
-    }
-    if method == "POST" {
-        let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
-        return respond(
-            &mut stream,
-            &serde_json::json!({
-                "id": format!("folder-{id}"),
-                "name": "folder",
-                "mimeType": "application/vnd.google-apps.folder",
-                "parents": ["root"]
-            }),
-        );
-    }
-    if method == "PUT" && path.starts_with("/session/") {
-        let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
-        return respond(
-            &mut stream,
-            &serde_json::json!({
-                "id": format!("file-{id}"),
-                "name": "uploaded",
-                "md5Checksum": md5_hex(&body),
-            }),
-        );
-    }
-    respond(&mut stream, &serde_json::json!({"error": "not found"}));
-}
-
-fn respond(stream: &mut TcpStream, body: &serde_json::Value) {
-    let payload = body.to_string();
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-}
-
-fn md5_hex(bytes: &[u8]) -> String {
-    use md5::Digest as _;
-    md5::Md5::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn test_config(source: &std::path::Path) -> Config {
+fn test_config(destination: &Path) -> Config {
     Config {
+        google: Default::default(),
         backup: BackupConfig {
-            sources: vec![source.to_path_buf()],
-            destination_folder_path: "Backups/Test".into(),
-            preserve_permissions: false,
-            follow_symlinks: false,
+            source_mode: SourceMode::MyDrive,
+            source_folder_id: String::new(),
+            destination_dir: destination.to_path_buf(),
             max_file_size_mb: 10,
-            include_all: true,
+            download_concurrency: 1,
             ..Default::default()
         },
         schedule: ScheduleConfig::default(),
         app: Default::default(),
-        google: Default::default(),
     }
 }
 
@@ -178,8 +42,8 @@ async fn run_once(
     client: &DriveClient,
     config: &Config,
     state: &mut StateStore,
-    lock_path: &std::path::Path,
-) -> Result<gdrive_core::backup::RunReport, String> {
+    lock_path: &Path,
+) -> Result<RunReport, String> {
     let request = RunRequest {
         drive: client,
         config,
@@ -193,20 +57,19 @@ async fn run_once(
 }
 
 #[tokio::test]
-async fn incremental_runs_upload_only_new_and_changed_files() {
+async fn incremental_runs_download_only_new_and_changed_files() {
     let dir = tempfile::tempdir().expect("tmpdir");
-    let source = dir.path().join("source");
-    std::fs::create_dir_all(&source).expect("source dir");
-    std::fs::write(source.join("a.txt"), b"alpha").expect("a");
-    std::fs::write(source.join("b.txt"), b"bravo").expect("b");
+    let destination = dir.path().join("DriveBackup");
 
-    let mock = start_mock();
-    let client = DriveClient::new(reqwest::Client::new(), "test-token").with_base_urls(
-        &format!("http://127.0.0.1:{}/drive/v3/files", mock.port),
-        &format!("http://127.0.0.1:{}/upload/drive/v3/files", mock.port),
-    );
+    let mock = MockDrive::start(vec![
+        MockItem::folder("root", "My Drive", "root"),
+        MockItem::file("f-a", "a.txt", "root", b"alpha"),
+        MockItem::file("f-b", "b.txt", "root", b"bravo"),
+    ]);
+    let client = DriveClient::new(reqwest::Client::new(), "test-token")
+        .with_base_urls(&mock.api_base(), &mock.about_base());
 
-    let config = test_config(&source);
+    let config = test_config(&destination);
     let state_path = dir.path().join("state.json");
     let lock_path = dir.path().join("run.lock");
 
@@ -215,46 +78,137 @@ async fn incremental_runs_upload_only_new_and_changed_files() {
     let report = run_once(&client, &config, &mut state, &lock_path)
         .await
         .expect("first run");
-    assert_eq!(report.files_uploaded, 2, "both files must be uploaded");
+    assert_eq!(report.files_downloaded, 2, "both files must be downloaded");
     assert_eq!(report.errors, Vec::<String>::new(), "no errors expected");
     assert_eq!(state.len(), 2);
     assert!(state_path.exists(), "state.json must be persisted");
+    assert_eq!(
+        std::fs::read(destination.join("a.txt")).unwrap(),
+        b"alpha",
+        "the file must land in the local destination folder"
+    );
+    assert_eq!(std::fs::read(destination.join("b.txt")).unwrap(), b"bravo");
 
     // --- run 2: nothing changed ----------------------------------------------
     let mut state = StateStore::load(&state_path).expect("reload state");
     let report = run_once(&client, &config, &mut state, &lock_path)
         .await
         .expect("second run");
-    assert_eq!(report.files_uploaded, 0, "no file may be re-uploaded");
+    assert_eq!(
+        report.files_downloaded, 0,
+        "no file may be downloaded again"
+    );
     assert_eq!(report.files_unchanged, 2);
 
-    // --- run 3: one file changed ---------------------------------------------
-    std::fs::write(source.join("a.txt"), b"alpha, but longer now").expect("modify a");
+    // --- run 3: one file changed on Drive ------------------------------------
+    mock.set_content("f-a", b"alpha, but longer now");
     let mut state = StateStore::load(&state_path).expect("reload state");
     let report = run_once(&client, &config, &mut state, &lock_path)
         .await
         .expect("third run");
     assert_eq!(
-        report.files_uploaded, 1,
-        "only the changed file is uploaded again"
+        report.files_downloaded, 1,
+        "only the changed file is downloaded again"
     );
     assert_eq!(report.files_unchanged, 1);
+    assert_eq!(
+        std::fs::read(destination.join("a.txt")).unwrap(),
+        b"alpha, but longer now"
+    );
 
-    // --- the client never performs a destructive request ----------------------
-    let requests = mock.requests.lock().unwrap().clone();
+    // --- the client never performs a write request ---------------------------
+    let requests = mock.captured();
     assert!(requests.len() > 4, "the mock did not see enough traffic");
     for request in &requests {
-        assert!(
-            request.method == "GET" || request.method == "POST" || request.method == "PUT",
+        assert_eq!(
+            request.method, "GET",
             "unexpected HTTP method: {} {}",
-            request.method,
-            request.path
+            request.method, request.path
         );
         assert!(
             !request.path.contains("trash") && !request.path.contains("delete"),
             "destructive endpoint: {}",
             request.path
         );
+        assert!(
+            !request.path.contains("upload"),
+            "upload endpoint: {}",
+            request.path
+        );
     }
-    assert!(mock.counter.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn a_file_removed_on_drive_keeps_its_local_copy() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let destination = dir.path().join("DriveBackup");
+
+    let mock = MockDrive::start(vec![
+        MockItem::folder("root", "My Drive", "root"),
+        MockItem::file("f-a", "a.txt", "root", b"alpha"),
+        MockItem::file("f-b", "b.txt", "root", b"bravo"),
+    ]);
+    let client = DriveClient::new(reqwest::Client::new(), "test-token")
+        .with_base_urls(&mock.api_base(), &mock.about_base());
+
+    let config = test_config(&destination);
+    let state_path = dir.path().join("state.json");
+    let lock_path = dir.path().join("run.lock");
+
+    let mut state = StateStore::load(&state_path).expect("load state");
+    let report = run_once(&client, &config, &mut state, &lock_path)
+        .await
+        .expect("first run");
+    assert_eq!(report.files_downloaded, 2);
+
+    // The file disappears from Drive.
+    mock.remove_item("f-b");
+
+    let mut state = StateStore::load(&state_path).expect("reload state");
+    let report = run_once(&client, &config, &mut state, &lock_path)
+        .await
+        .expect("second run");
+    assert_eq!(report.files_gone_from_drive, 1);
+    assert_eq!(report.files_downloaded, 0);
+    assert!(
+        destination.join("b.txt").exists(),
+        "the local copy of a file deleted on Drive must be kept"
+    );
+}
+
+#[tokio::test]
+async fn a_single_folder_source_is_downloaded_with_its_structure() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let destination = dir.path().join("DriveBackup");
+
+    let mock = MockDrive::start(vec![
+        MockItem::folder("root", "My Drive", "root"),
+        MockItem::folder("src", "Photos", "root"),
+        MockItem::file("f-1", "img.png", "src", b"png-bytes"),
+        MockItem::file("f-other", "other.txt", "root", b"not in the source folder"),
+    ]);
+    let client = DriveClient::new(reqwest::Client::new(), "test-token")
+        .with_base_urls(&mock.api_base(), &mock.about_base());
+
+    let mut config = test_config(&destination);
+    config.backup.source_mode = SourceMode::Folder;
+    config.backup.source_folder_id = "src".into();
+    config.backup.source_folder_name = "Photos".into();
+
+    let state_path = dir.path().join("state.json");
+    let lock_path = dir.path().join("run.lock");
+    let mut state = StateStore::load(&state_path).expect("load state");
+    let report = run_once(&client, &config, &mut state, &lock_path)
+        .await
+        .expect("run");
+
+    assert_eq!(report.files_downloaded, 1);
+    assert!(
+        destination.join("img.png").exists(),
+        "the file of the selected source folder must be downloaded"
+    );
+    assert!(
+        !destination.join("other.txt").exists(),
+        "a file outside the selected source folder must not be downloaded"
+    );
 }

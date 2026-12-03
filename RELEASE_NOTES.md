@@ -6,11 +6,17 @@ First release of the desktop application.
 
 ### Features
 
-- Incremental backup of one or more local folders to Google Drive.
+- One-way, incremental backup of **Google Drive to a local folder**: Google Drive is the
+  source, a folder on your disk is the destination. Data only ever travels downwards.
 - Google sign-in through the system browser (OAuth 2.0 Authorization Code + PKCE).
 - Secure token storage in the OS keychain, with an AES-256-GCM encrypted file fallback.
-- Configurable destination folder, exclude patterns, maximum file size, upload concurrency
-  and a minimum interval between uploads.
+- Configurable source (all of "My Drive", or a single Drive folder including its
+  sub-folders), a local destination folder, exclude patterns, a maximum file size,
+  download concurrency and a minimum interval between downloads.
+- Resumable downloads (HTTP `Range` + `.part` files) with atomic rename and MD5
+  verification against the Drive checksum.
+- Google Workspace documents (Docs / Sheets / Slides / Drawings) are exported to
+  `.docx` / `.xlsx` / `.pptx` / `.png`, or skipped.
 - Manual / hourly / daily / weekly scheduling; settings are stored on disk and re-read on
   every execution, including head-less runs.
 - Live progress in the main window: current file, bytes transferred, throughput and ETA,
@@ -21,12 +27,13 @@ First release of the desktop application.
 
 ### Google Drive access policy
 
-- Read-only with respect to the Drive content that already exists: the only write
-  operation is creating a new backup file or folder inside the app's own destination
-  folder.
-- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.file`.
-- No delete, trash, permission or update-existing calls exist in the client. A file that
-  was removed locally is never mirrored as a deletion on Drive.
+- **Strictly read-only.** Google Drive is only ever read; the application never creates,
+  uploads, updates, renames, moves, shares or deletes anything on Drive.
+- The OAuth scope is a single one: `https://www.googleapis.com/auth/drive.readonly`.
+- The Drive client has no write methods at all — only `GET` requests (`files.list`,
+  `files.get`, `files.get?alt=media`, `files.export`).
+- A file that disappears from Drive is never deleted locally; the local copy is kept and
+  the run is recorded in the history.
 
 ### Platforms
 

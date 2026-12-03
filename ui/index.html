@@ -30,7 +30,8 @@
           <button class="primary" id="btn-start">Start backup now</button>
           <button class="ghost" id="btn-pause" disabled>Pause</button>
           <button class="ghost" id="btn-cancel" disabled>Cancel</button>
-          <button class="ghost" id="btn-open-dest">Open destination</button>
+          <button class="ghost" id="btn-open-folder">Open backup folder</button>
+          <button class="ghost" id="btn-open-source">Open source in Drive</button>
           <span class="spacer"></span>
           <span class="pill" id="status-pill">Idle</span>
         </div>
@@ -53,12 +54,17 @@
       </div>
 
       <div class="card">
-        <h2>Sources</h2>
-        <ul id="source-list" class="plain-list"></ul>
-        <h2>Destination</h2>
+        <h2>Source — Google Drive (read-only)</h2>
+        <p class="muted" id="source">—</p>
+        <h2>Destination — local folder</h2>
         <p class="muted" id="destination">—</p>
         <h2>Schedule</h2>
         <p class="muted" id="schedule">—</p>
+        <p class="muted small">
+          One-way backup: files travel from Google Drive down into the local folder.
+          Nothing is ever uploaded back to Drive, and a file removed from Drive keeps
+          its local copy.
+        </p>
       </div>
     </section>
 
@@ -89,29 +95,45 @@
           <button class="ghost" id="btn-signout">Sign out</button>
         </div>
         <p class="muted small">
-          Scope: <code>drive.file</code> only. The app can read nothing it did not create and
-          never deletes anything on Drive.
+          Scope: <code>drive.readonly</code> only. Google Drive is read-only for this
+          app — it never creates, uploads, renames, moves or deletes anything there.
         </p>
       </div>
 
       <div class="card">
-        <h2>Backup scope</h2>
-        <label class="inline"><input type="checkbox" id="include-all" /> Back up everything inside the selected root folders (ignore the default excludes)</label>
-        <div id="sources-editor"></div>
+        <h2>Source (Google Drive)</h2>
+        <label>What to back up</label>
+        <select id="source-mode">
+          <option value="my_drive">All of My Drive</option>
+          <option value="folder">One Drive folder (with its sub-folders)</option>
+        </select>
+        <label>Drive folder ID (only for “One Drive folder”)</label>
+        <input type="text" id="source-folder-id" placeholder="1AbCdEf… (the id from the Drive URL)" />
+        <label>Drive folder name (label only)</label>
+        <input type="text" id="source-folder-name" placeholder="Photos" />
+        <label class="inline"><input type="checkbox" id="include-shared" /> Include items shared with me</label>
+        <label class="inline"><input type="checkbox" id="follow-shortcuts" /> Follow Drive shortcuts to their target</label>
+      </div>
+
+      <div class="card">
+        <h2>Destination (local folder)</h2>
         <div class="row">
-          <button class="ghost" id="btn-add-source">Add folder…</button>
-          <button class="ghost" id="btn-remove-source">Remove last</button>
+          <input type="text" id="dest-path" placeholder="/home/user/DriveBackup" />
+          <button class="ghost" id="btn-pick-dest">Choose folder…</button>
         </div>
-        <label>Destination folder (inside your Drive)</label>
-        <input type="text" id="dest-path" placeholder="/gDrive-Backup/my-laptop" />
-        <label>Exclude patterns (one per line, e.g. <code>.git/</code>)</label>
+        <p class="muted small" id="dest-state"></p>
+        <label>Exclude patterns (one per line, matched against the Drive path)</label>
         <textarea id="exclude-globs" rows="4"></textarea>
-        <label class="inline"><input type="checkbox" id="follow-symlinks" /> Follow symbolic links</label>
         <label>Maximum file size (MB, 0 = unlimited)</label>
         <input type="number" id="max-size" min="0" />
-        <label>Parallel uploads (1–8)</label>
+        <label>Google Workspace documents</label>
+        <select id="workspace-export">
+          <option value="binary">Export them (.docx / .xlsx / .pptx / .png)</option>
+          <option value="skip">Skip them</option>
+        </select>
+        <label>Parallel downloads (1–8)</label>
         <input type="number" id="concurrency" min="1" max="8" />
-        <label>Minimum delay between uploads (ms, rate limit)</label>
+        <label>Minimum delay between downloads (ms, rate limit)</label>
         <input type="number" id="min-interval" min="0" />
       </div>
 

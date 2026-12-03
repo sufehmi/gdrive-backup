@@ -291,7 +291,7 @@ fi
 
 log "mengunduh ${ASSET_URL}"
 TMPDIR_="$(mktemp -d)"
-# shellcheck disable=SC2317  # invoked indirectly through the EXIT trap
+# shellcheck disable=SC2317,SC2329  # invoked indirectly through the EXIT trap
 cleanup() { rm -rf "$TMPDIR_"; }
 trap cleanup EXIT
 

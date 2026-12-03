@@ -5,7 +5,6 @@ const invoke = T.core.invoke;
 const listen = T.event.listen;
 
 const $ = (id) => document.getElementById(id);
-const sources = [];
 
 // ---------------------------------------------------------------- utilities
 function fmtBytes(n) {
@@ -29,6 +28,14 @@ function toast(el, text, isError = false) {
   el.textContent = text;
   el.style.color = isError ? 'var(--err)' : 'var(--muted)';
 }
+function describeSource(backup) {
+  if (backup.source_mode === 'folder') {
+    return backup.source_folder_name
+      ? `Drive folder “${backup.source_folder_name}” (id ${backup.source_folder_id})`
+      : `Drive folder ${backup.source_folder_id}`;
+  }
+  return 'All of My Drive';
+}
 
 // -------------------------------------------------------------------- tabs
 document.querySelectorAll('.tab').forEach((btn) => {
@@ -41,41 +48,21 @@ document.querySelectorAll('.tab').forEach((btn) => {
 });
 
 // ------------------------------------------------------------------ config
-function renderSources() {
-  const box = $('sources-editor');
-  box.innerHTML = '';
-  sources.forEach((path, i) => {
-    const row = document.createElement('div');
-    row.className = 'source-row';
-    row.innerHTML = `<input type="text" data-index="${i}" value="${esc(path)}" />
-      <button class="ghost" data-remove="${i}">✕</button>`;
-    box.appendChild(row);
-  });
-  $('source-list').innerHTML = sources.length
-    ? sources.map((s) => `<li>${esc(s)}</li>`).join('')
-    : '<li class="muted">No source folders configured yet</li>';
-  box.querySelectorAll('button[data-remove]').forEach((b) => {
-    b.addEventListener('click', () => {
-      sources.splice(Number(b.dataset.remove), 1);
-      renderSources();
-    });
-  });
-}
-
 function collectConfig(base) {
   const cfg = base;
   cfg.google.client_id = $('client-id').value.trim();
-  cfg.backup.sources = Array.from(
-    document.querySelectorAll('#sources-editor input[type=text]'),
-  ).map((i) => i.value.trim()).filter((v) => v.length > 0);
-  cfg.backup.destination_folder_path = $('dest-path').value.trim() || '/gDrive-Backup/';
+  cfg.backup.source_mode = $('source-mode').value;
+  cfg.backup.source_folder_id = $('source-folder-id').value.trim();
+  cfg.backup.source_folder_name = $('source-folder-name').value.trim();
+  cfg.backup.include_shared_with_me = $('include-shared').checked;
+  cfg.backup.follow_shortcuts = $('follow-shortcuts').checked;
+  cfg.backup.destination_dir = $('dest-path').value.trim();
   cfg.backup.exclude_globs = $('exclude-globs').value
     .split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
-  cfg.backup.follow_symlinks = $('follow-symlinks').checked;
   cfg.backup.max_file_size_mb = Number($('max-size').value || 0);
-  cfg.backup.include_all = $('include-all').checked;
-  cfg.backup.upload_concurrency = Math.min(8, Math.max(1, Number($('concurrency').value || 2)));
-  cfg.backup.min_upload_interval_ms = Number($('min-interval').value || 0);
+  cfg.backup.workspace_export = $('workspace-export').value;
+  cfg.backup.download_concurrency = Math.min(8, Math.max(1, Number($('concurrency').value || 2)));
+  cfg.backup.min_download_interval_ms = Number($('min-interval').value || 0);
   cfg.app.auto_install_updates = $('auto-update').checked;
   cfg.schedule.enabled = $('sched-enabled').checked;
   cfg.schedule.frequency = $('sched-frequency').value;
@@ -91,16 +78,18 @@ let loadedConfig = null;
 async function loadConfig() {
   const cfg = await invoke('get_config');
   loadedConfig = cfg;
-  sources.length = 0;
-  (cfg.backup.sources || []).forEach((s) => sources.push(s));
   $('client-id').value = cfg.google.client_id || '';
-  $('dest-path').value = cfg.backup.destination_folder_path || '/gDrive-Backup/';
+  $('source-mode').value = cfg.backup.source_mode || 'my_drive';
+  $('source-folder-id').value = cfg.backup.source_folder_id || '';
+  $('source-folder-name').value = cfg.backup.source_folder_name || '';
+  $('include-shared').checked = !!cfg.backup.include_shared_with_me;
+  $('follow-shortcuts').checked = !!cfg.backup.follow_shortcuts;
+  $('dest-path').value = cfg.backup.destination_dir || '';
   $('exclude-globs').value = (cfg.backup.exclude_globs || []).join('\n');
-  $('follow-symlinks').checked = !!cfg.backup.follow_symlinks;
   $('max-size').value = cfg.backup.max_file_size_mb || 0;
-  $('include-all').checked = !!cfg.backup.include_all;
-  $('concurrency').value = cfg.backup.upload_concurrency || 2;
-  $('min-interval').value = cfg.backup.min_upload_interval_ms || 0;
+  $('workspace-export').value = cfg.backup.workspace_export || 'binary';
+  $('concurrency').value = cfg.backup.download_concurrency || 2;
+  $('min-interval').value = cfg.backup.min_download_interval_ms || 0;
   $('auto-update').checked = !!cfg.app.auto_install_updates;
   $('sched-enabled').checked = !!cfg.schedule.enabled;
   $('sched-frequency').value = cfg.schedule.frequency || 'daily';
@@ -108,8 +97,8 @@ async function loadConfig() {
   $('sched-weekday').value = cfg.schedule.weekday || 'sunday';
   $('sched-on-start').checked = !!cfg.schedule.run_on_start;
   $('app-version').textContent = cfg.app.version;
-  $('destination').textContent = cfg.backup.destination_folder_path;
-  renderSources();
+  $('source').textContent = describeSource(cfg.backup);
+  $('destination').textContent = cfg.backup.destination_dir || '(not chosen yet)';
   const desc = await invoke('schedule_description', { config: cfg });
   const next = await invoke('next_run_info', { config: cfg });
   $('schedule').textContent = next ? `${desc} — next run ${new Date(next).toLocaleString()}` : desc;
@@ -124,8 +113,6 @@ $('btn-save').addEventListener('click', async () => {
     }
     const cfg = collectConfig(loadedConfig);
     await invoke('save_config', { config: cfg });
-    sources.length = 0;
-    cfg.backup.sources.forEach((s) => sources.push(s));
     await loadConfig();
     toast($('save-state'), 'Saved.');
     toast($('message'), 'Settings saved; the next run uses these values.');
@@ -134,20 +121,17 @@ $('btn-save').addEventListener('click', async () => {
   }
 });
 
-$('btn-add-source').addEventListener('click', async () => {
+$('btn-pick-dest').addEventListener('click', async () => {
   try {
     const picked = await invoke('pick_folder');
     if (picked) {
-      sources.push(picked);
-      renderSources();
+      $('dest-path').value = picked;
+      await invoke('validate_destination', { path: picked });
+      toast($('dest-state'), 'Folder is writable.');
     }
   } catch (e) {
-    toast($('message'), String(e), true);
+    toast($('dest-state'), String(e), true);
   }
-});
-$('btn-remove-source').addEventListener('click', () => {
-  sources.pop();
-  renderSources();
 });
 
 // -------------------------------------------------------------------- auth
@@ -191,7 +175,7 @@ function renderProgress(p) {
   if (!p) return;
   $('status-pill').textContent = p.status;
   $('status-pill').className = 'pill';
-  if (/Uploading|Scanning|Verifying|Waiting/i.test(p.status)) $('status-pill').classList.add('running');
+  if (/Downloading|Listing|Verifying|Waiting/i.test(p.status)) $('status-pill').classList.add('running');
   if (p.status === 'Done') $('status-pill').classList.add('done');
   if (p.status === 'Error') $('status-pill').classList.add('error');
   $('current-file').textContent = p.current_file || p.status;
@@ -203,7 +187,7 @@ function renderProgress(p) {
   $('speed').textContent = p.speed_bps ? `${fmtBytes(p.speed_bps)}/s` : '—';
   $('eta').textContent = `ETA ${fmtEta(p.eta_seconds)}`;
   if (p.message) $('message').textContent = p.message;
-  const running = /Uploading|Scanning|Verifying|Waiting/i.test(p.status);
+  const running = /Downloading|Listing|Verifying|Waiting/i.test(p.status);
   $('btn-cancel').disabled = !running;
   $('btn-pause').disabled = !running;
   $('btn-pause').textContent = p.status === 'Paused' ? 'Resume' : 'Pause';
@@ -227,9 +211,16 @@ $('btn-pause').addEventListener('click', async () => {
     await invoke('pause_backup');
   }
 });
-$('btn-open-dest').addEventListener('click', async () => {
+$('btn-open-folder').addEventListener('click', async () => {
   try {
-    await invoke('open_destination');
+    await invoke('open_backup_folder');
+  } catch (e) {
+    toast($('message'), String(e), true);
+  }
+});
+$('btn-open-source').addEventListener('click', async () => {
+  try {
+    await invoke('open_source_in_drive');
   } catch (e) {
     toast($('message'), String(e), true);
   }

@@ -8,7 +8,7 @@ edition = "2021"
 rust-version = "1.77"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/sufehmi/gdrive-backup"
-description = "Incremental backup of local folders to Google Drive"
+description = "One-way incremental backup of Google Drive to a local folder"
 
 [workspace.dependencies]
 anyhow = "1"

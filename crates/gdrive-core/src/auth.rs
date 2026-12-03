@@ -3,7 +3,7 @@
 //! The system browser is used for the consent screen; the app listens on a
 //! temporary loopback port and captures the redirect.
 //!
-//! The only scope ever requested is `drive.file` — see [`crate::DRIVE_SCOPE`].
+//! The only scope ever requested is `drive.readonly` — see [`crate::DRIVE_SCOPE`].
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -455,10 +455,11 @@ mod tests {
     }
 
     #[test]
-    fn authorization_url_requests_only_drive_file_scope() {
+    fn authorization_url_requests_only_the_readonly_scope() {
         let url = authorization_url("cid", "http://127.0.0.1:1234/cb", "st8", "chal");
-        assert!(url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file"));
+        assert!(url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.readonly"));
         assert!(!url.contains("auth%2Fdrive&"));
+        assert!(!url.contains("drive.file"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("state=st8"));
@@ -466,9 +467,9 @@ mod tests {
 
     #[test]
     fn query_parsing() {
-        let q = parse_query("code=abc%2F123&scope=drive.file&state=xy");
+        let q = parse_query("code=abc%2F123&scope=drive.readonly&state=xy");
         assert_eq!(q.get("code").unwrap(), "abc/123");
-        assert_eq!(q.get("scope").unwrap(), "drive.file");
+        assert_eq!(q.get("scope").unwrap(), "drive.readonly");
         assert_eq!(q.get("state").unwrap(), "xy");
     }
 
@@ -477,7 +478,7 @@ mod tests {
         let ok = TokenSet {
             access_token: "a".into(),
             refresh_token: None,
-            scope: "https://www.googleapis.com/auth/drive.file".into(),
+            scope: "https://www.googleapis.com/auth/drive.readonly".into(),
             expires_in: 3600,
             token_type: "Bearer".into(),
             expires_at: 0,
@@ -486,7 +487,7 @@ mod tests {
 
         let bad = TokenSet {
             scope:
-                "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file"
+                "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.readonly"
                     .into(),
             ..ok.clone()
         };
@@ -551,7 +552,7 @@ mod tests {
 
     #[test]
     fn urlencode_roundtrip() {
-        let raw = "https://www.googleapis.com/auth/drive.file";
+        let raw = "https://www.googleapis.com/auth/drive.readonly";
         assert_eq!(urldecode(&urlencode(raw)), raw);
         assert_eq!(urlencode("a b"), "a%20b");
     }

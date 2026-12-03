@@ -1,0 +1,372 @@
+//! Shared mock of the Google Drive API — **read-only by construction**.
+//!
+//! The mock serves `files.list`, `files.get`, `files.get?alt=media` and
+//! `files.export`, and answers every non-`GET` request with `405 Method Not Allowed`
+//! while recording it. The tests therefore prove that the application never writes
+//! to Drive.
+//!
+//! No real Google account is ever contacted by the test-suite.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// One item of the mock Drive.
+#[derive(Clone, Debug)]
+pub struct MockItem {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub parents: Vec<String>,
+    pub content: Vec<u8>,
+    pub md5: Option<String>,
+    pub modified_time: String,
+}
+
+impl MockItem {
+    pub fn file(id: &str, name: &str, parent: &str, content: &[u8]) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mime_type: "application/octet-stream".into(),
+            parents: vec![parent.into()],
+            content: content.to_vec(),
+            md5: Some(md5_hex(content)),
+            modified_time: "2026-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    pub fn folder(id: &str, name: &str, parent: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mime_type: "application/vnd.google-apps.folder".into(),
+            parents: vec![parent.into()],
+            content: Vec::new(),
+            md5: None,
+            modified_time: "2026-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    pub fn google_doc(id: &str, name: &str, parent: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mime_type: "application/vnd.google-apps.document".into(),
+            parents: vec![parent.into()],
+            content: b"fake exported document".to_vec(),
+            md5: None,
+            modified_time: "2026-01-01T00:00:00.000Z".into(),
+        }
+    }
+}
+
+/// A request captured by the mock server.
+#[derive(Clone, Debug)]
+pub struct Captured {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+}
+
+/// The mock Drive server.
+pub struct MockDrive {
+    pub port: u16,
+    pub requests: Arc<Mutex<Vec<Captured>>>,
+    items: Arc<Mutex<Vec<MockItem>>>,
+}
+
+impl MockDrive {
+    /// Start a mock serving the given items.
+    pub fn start(items: Vec<MockItem>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock drive");
+        let port = listener.local_addr().expect("addr").port();
+        let requests: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+        let store: Arc<Mutex<Vec<MockItem>>> = Arc::new(Mutex::new(items));
+
+        let sink = requests.clone();
+        let items = store.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let sink = sink.clone();
+                let items = items.clone();
+                thread::spawn(move || handle(stream, &sink, &items));
+            }
+        });
+
+        Self {
+            port,
+            requests,
+            items: store,
+        }
+    }
+
+    /// Base URL of the Drive API used by the client.
+    pub fn api_base(&self) -> String {
+        format!("http://127.0.0.1:{}/drive/v3/files", self.port)
+    }
+
+    /// Base URL of the `about` endpoint.
+    pub fn about_base(&self) -> String {
+        format!("http://127.0.0.1:{}/drive/v3/about", self.port)
+    }
+
+    /// Replace the content of an item (simulates a change on Drive).
+    pub fn set_content(&self, id: &str, content: &[u8]) {
+        let mut items = self.items.lock().unwrap();
+        if let Some(item) = items.iter_mut().find(|i| i.id == id) {
+            item.content = content.to_vec();
+            item.md5 = Some(md5_hex(content));
+            item.modified_time = "2026-06-01T00:00:00.000Z".into();
+        }
+    }
+
+    /// Remove an item (simulates a file deleted on Drive).
+    pub fn remove_item(&self, id: &str) {
+        self.items.lock().unwrap().retain(|i| i.id != id);
+    }
+
+    /// All captured requests.
+    pub fn captured(&self) -> Vec<Captured> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn handle(
+    mut stream: TcpStream,
+    sink: &Arc<Mutex<Vec<Captured>>>,
+    items: &Arc<Mutex<Vec<MockItem>>>,
+) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.trim().is_empty() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim_end().to_string();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let mut body = Vec::new();
+    if let Some(len) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        body.resize(len, 0);
+        let _ = reader.read_exact(&mut body);
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+
+    sink.lock().unwrap().push(Captured {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+    });
+
+    // The mock is read-only: anything that is not a GET is refused.
+    if method != "GET" {
+        respond_status(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"the mock Drive only accepts GET requests",
+        );
+        return;
+    }
+
+    let items = items.lock().unwrap().clone();
+    let decoded = gdrive_core::auth::urldecode(&query);
+
+    // --- files.list ---------------------------------------------------------
+    if path == "/drive/v3/files" {
+        let wanted_parent = if decoded.contains("in parents") {
+            decoded
+                .split("' in parents")
+                .next()
+                .and_then(|head| head.rsplit('\'').next())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let files: Vec<serde_json::Value> = items
+            .iter()
+            .filter(|item| {
+                match &wanted_parent {
+                    // `trashed = false` alone means "everything".
+                    None => true,
+                    Some(parent) => item.parents.iter().any(|p| p == parent),
+                }
+            })
+            .map(item_json)
+            .collect();
+        respond_json(&mut stream, 200, "OK", &serde_json::json!({"files": files}));
+        return;
+    }
+
+    // --- files.get / files.get?alt=media ------------------------------------
+    if let Some(rest) = path.strip_prefix("/drive/v3/files/") {
+        let is_export = rest.ends_with("/export");
+        let id = rest
+            .strip_suffix("/export")
+            .unwrap_or(rest)
+            .trim_end_matches('/')
+            .to_string();
+        let item = items.iter().find(|i| i.id == id);
+
+        match item {
+            None => {
+                respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": {"code": 404, "message": "file not found"}}),
+                );
+            }
+            Some(item) => {
+                if is_export {
+                    if item.mime_type.starts_with("application/vnd.google-apps.") {
+                        respond_bytes(&mut stream, 200, "OK", &item.content);
+                    } else {
+                        respond_json(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            &serde_json::json!({"error": {"code": 403, "message": "cannot export this file"}}),
+                        );
+                    }
+                    return;
+                }
+                if decoded.contains("alt=media") {
+                    // Range support for resumable downloads.
+                    if let Some(range) = headers.get("range") {
+                        let offset: usize = range
+                            .trim_start_matches("bytes=")
+                            .split('-')
+                            .next()
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if offset >= item.content.len() {
+                            respond_status(
+                                &mut stream,
+                                416,
+                                "Range Not Satisfiable",
+                                "text/plain",
+                                b"",
+                            );
+                            return;
+                        }
+                        let slice = item.content[offset..].to_vec();
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&slice);
+                        let _ = stream.flush();
+                        return;
+                    }
+                    respond_bytes(&mut stream, 200, "OK", &item.content);
+                    return;
+                }
+                respond_json(&mut stream, 200, "OK", &item_json(item));
+                return;
+            }
+        }
+    }
+
+    // --- about.get ----------------------------------------------------------
+    if path == "/drive/v3/about" {
+        respond_json(
+            &mut stream,
+            200,
+            "OK",
+            &serde_json::json!({"user": {"emailAddress": "mock@example.com"}}),
+        );
+        return;
+    }
+
+    respond_json(
+        &mut stream,
+        404,
+        "Not Found",
+        &serde_json::json!({"error": {"code": 404, "message": "unknown endpoint"}}),
+    );
+}
+
+fn item_json(item: &MockItem) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), item.id.clone().into());
+    map.insert("name".into(), item.name.clone().into());
+    map.insert("mimeType".into(), item.mime_type.clone().into());
+    map.insert("parents".into(), item.parents.clone().into());
+    map.insert("modifiedTime".into(), item.modified_time.clone().into());
+    if let Some(md5) = &item.md5 {
+        map.insert("md5Checksum".into(), md5.clone().into());
+        map.insert("size".into(), item.content.len().to_string().into());
+    }
+    serde_json::Value::Object(map)
+}
+
+fn respond_json(stream: &mut TcpStream, status: u16, reason: &str, body: &serde_json::Value) {
+    let payload = body.to_string();
+    respond_status(
+        stream,
+        status,
+        reason,
+        "application/json",
+        payload.as_bytes(),
+    );
+}
+
+fn respond_bytes(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) {
+    respond_status(stream, status, reason, "application/octet-stream", body);
+}
+
+fn respond_status(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+/// MD5 of a byte slice, lowercase hex.
+pub fn md5_hex(bytes: &[u8]) -> String {
+    use md5::Digest as _;
+    md5::Md5::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}

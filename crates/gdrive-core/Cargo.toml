@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "GUI-independent core of gDrive-Backup: config, state, incremental diff, OAuth, Drive client, scheduler, updater"
+description = "GUI-independent core of gDrive-Backup: config, state, incremental diff, OAuth, read-only Drive client, downloader, scheduler, updater"
 
 [dependencies]
 anyhow.workspace = true

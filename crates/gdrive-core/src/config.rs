@@ -2,6 +2,11 @@
 //!
 //! The configuration is re-read from disk on every execution, including scheduled
 //! head-less runs, so changes made in the UI always take effect on the next run.
+//!
+//! # Direction
+//!
+//! The **source** is Google Drive (read-only) and the **destination** is a local
+//! folder. See [`BackupConfig`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +44,17 @@ pub enum Frequency {
     Weekly,
 }
 
+/// Which part of Google Drive is the backup source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceMode {
+    /// The whole "My Drive" of the signed-in account.
+    #[default]
+    MyDrive,
+    /// A single Drive folder (by id), including all of its sub-folders.
+    Folder,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GoogleConfig {
@@ -56,35 +72,63 @@ impl Default for GoogleConfig {
     }
 }
 
+/// What should happen with a Google Workspace document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceExport {
+    /// Skip Workspace documents entirely (they are recorded in the run history).
+    Skip,
+    /// Export them to a binary format (`.docx` / `.xlsx` / `.pptx` / `.png`).
+    #[default]
+    Binary,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
-    pub destination_folder_id: Option<String>,
-    pub destination_folder_path: String,
-    pub include_all: bool,
-    pub sources: Vec<PathBuf>,
+    // --- source: Google Drive (read-only) ---------------------------------
+    /// `"my_drive"` (everything) or `"folder"` (one Drive folder and its sub-folders).
+    pub source_mode: SourceMode,
+    /// Drive folder id; required when `source_mode = "folder"`.
+    pub source_folder_id: String,
+    /// Display name of the source folder (UI only).
+    pub source_folder_name: String,
+    /// Include items shared with the user by other people.
+    pub include_shared_with_me: bool,
+    /// Follow Drive shortcuts to their target (still read-only).
+    pub follow_shortcuts: bool,
+
+    // --- destination: a local folder --------------------------------------
+    /// Absolute path of the local folder the backup is written to.
+    pub destination_dir: PathBuf,
+    /// Exclude patterns, matched against the relative Drive path.
     pub exclude_globs: Vec<String>,
-    pub follow_symlinks: bool,
-    /// 0 = unlimited.
+    /// 0 = unlimited; bigger remote files are skipped and reported.
     pub max_file_size_mb: u64,
-    pub preserve_permissions: bool,
-    /// Maximum number of files uploaded in parallel (1..=8).
-    pub upload_concurrency: usize,
-    /// Minimum delay between two upload starts, in milliseconds (rate limit).
-    pub min_upload_interval_ms: u64,
+
+    // --- Google Workspace documents ---------------------------------------
+    /// What to do with Docs / Sheets / Slides / Drawings.
+    pub workspace_export: WorkspaceExport,
+    /// Target mime type for Google Docs.
+    pub export_docs_mime: String,
+    /// Target mime type for Google Sheets.
+    pub export_sheets_mime: String,
+    /// Target mime type for Google Slides.
+    pub export_slides_mime: String,
+    /// Target mime type for Google Drawings.
+    pub export_drawings_mime: String,
+
+    // --- runtime -----------------------------------------------------------
+    /// Maximum number of files downloaded in parallel (1..=8).
+    pub download_concurrency: usize,
+    /// Minimum delay between two download starts, in milliseconds (rate limit).
+    pub min_download_interval_ms: u64,
 }
 
 impl BackupConfig {
     /// The exclude list actually used for a run.
-    ///
-    /// With `include_all` the *default* excludes are dropped so the entire root is
-    /// backed up; the user's own excludes are always honoured.
     pub fn effective_excludes(&self) -> Vec<String> {
-        let mut list: Vec<String> = if self.include_all {
-            Vec::new()
-        } else {
-            DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect()
-        };
+        let mut list: Vec<String> = DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect();
         for glob in &self.exclude_globs {
             if !list.contains(glob) {
                 list.push(glob.clone());
@@ -92,30 +136,46 @@ impl BackupConfig {
         }
         list
     }
+
+    /// Human readable description of the source, for the UI.
+    pub fn describe_source(&self) -> String {
+        match self.source_mode {
+            SourceMode::MyDrive => "All of My Drive".into(),
+            SourceMode::Folder => {
+                if self.source_folder_name.trim().is_empty() {
+                    "One Drive folder".into()
+                } else {
+                    format!("Drive folder “{}”", self.source_folder_name.trim())
+                }
+            }
+        }
+    }
 }
 
-/// Excludes applied by default (unless `include_all` is set).
-pub const DEFAULT_EXCLUDES: [&str; 5] = [".git/", "node_modules/", ".cache/", "*.tmp", "*.part"];
+/// Excludes applied by default (the user's own excludes are added on top).
+pub const DEFAULT_EXCLUDES: [&str; 4] = ["*.tmp", "*.part", "*.crdownload", ".DS_Store"];
 
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
-            destination_folder_id: None,
-            destination_folder_path: format!("/{}/", crate::DEFAULT_DEST_PREFIX),
-            include_all: false,
-            sources: Vec::new(),
-            exclude_globs: vec![
-                ".git/".into(),
-                "node_modules/".into(),
-                ".cache/".into(),
-                "*.tmp".into(),
-                "*.part".into(),
-            ],
-            follow_symlinks: false,
+            source_mode: SourceMode::MyDrive,
+            source_folder_id: String::new(),
+            source_folder_name: String::new(),
+            include_shared_with_me: false,
+            follow_shortcuts: false,
+            destination_dir: PathBuf::from(crate::DEFAULT_DEST_DIR_NAME),
+            exclude_globs: DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect(),
             max_file_size_mb: 0,
-            preserve_permissions: true,
-            upload_concurrency: 2,
-            min_upload_interval_ms: 0,
+            workspace_export: WorkspaceExport::Binary,
+            export_docs_mime:
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+            export_sheets_mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                .into(),
+            export_slides_mime:
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
+            export_drawings_mime: "image/png".into(),
+            download_concurrency: 2,
+            min_download_interval_ms: 0,
         }
     }
 }
@@ -238,13 +298,20 @@ impl Config {
         for scope in &self.google.scopes {
             if scope != DRIVE_SCOPE {
                 return Err(ConfigError::Validation(format!(
-                    "scope '{scope}' is not permitted: this application is read-only with respect to existing Drive content and must use only '{DRIVE_SCOPE}'"
+                    "scope '{scope}' is not permitted: this application only ever reads Google Drive and must use only '{DRIVE_SCOPE}'"
                 )));
             }
         }
-        if !self.backup.include_all && self.backup.sources.is_empty() {
+        if self.backup.source_mode == SourceMode::Folder
+            && self.backup.source_folder_id.trim().is_empty()
+        {
             return Err(ConfigError::Validation(
-                "no source folders configured (set backup.sources or backup.include_all)".into(),
+                "backup.source_folder_id must be set when backup.source_mode = 'folder'".into(),
+            ));
+        }
+        if self.backup.destination_dir.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "backup.destination_dir must not be empty".into(),
             ));
         }
         if self.schedule.frequency != Frequency::Manual {
@@ -263,11 +330,6 @@ impl Config {
                 "schedule.weekday '{}' is not a valid weekday name",
                 self.schedule.weekday
             )));
-        }
-        if self.backup.destination_folder_path.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "backup.destination_folder_path must not be empty".into(),
-            ));
         }
         Ok(())
     }
@@ -312,14 +374,18 @@ mod tests {
 
     fn valid_config() -> Config {
         let mut cfg = Config::default();
-        cfg.backup.sources = vec![PathBuf::from("/tmp")];
+        cfg.backup.destination_dir = PathBuf::from("/tmp/DriveBackup");
         cfg
     }
 
     #[test]
-    fn defaults_use_only_the_drive_file_scope() {
+    fn defaults_use_only_the_drive_readonly_scope() {
         let cfg = Config::default();
         assert_eq!(cfg.google.scopes, vec![DRIVE_SCOPE.to_string()]);
+        assert_eq!(
+            DRIVE_SCOPE,
+            "https://www.googleapis.com/auth/drive.readonly"
+        );
     }
 
     #[test]
@@ -333,17 +399,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_sources() {
-        let cfg = Config::default();
+    fn rejects_drive_file_scope() {
+        let mut cfg = valid_config();
+        cfg.google.scopes = vec!["https://www.googleapis.com/auth/drive.file".into()];
         assert!(cfg.validate().is_err());
     }
 
     #[test]
-    fn accepts_include_all_without_explicit_sources() {
-        let mut cfg = Config::default();
-        cfg.backup.include_all = true;
-        cfg.backup.sources = vec![PathBuf::from("/tmp")];
+    fn folder_mode_requires_a_folder_id() {
+        let mut cfg = valid_config();
+        cfg.backup.source_mode = SourceMode::Folder;
+        cfg.backup.source_folder_id = String::new();
+        assert!(cfg.validate().is_err());
+        cfg.backup.source_folder_id = "abc123".into();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn my_drive_mode_needs_no_folder_id() {
+        let cfg = valid_config();
+        assert_eq!(cfg.backup.source_mode, SourceMode::MyDrive);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_destination() {
+        let mut cfg = valid_config();
+        cfg.backup.destination_dir = PathBuf::new();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
@@ -352,8 +435,13 @@ mod tests {
         let path = dir.path().join("nested").join("config.toml");
         let mut cfg = valid_config();
         cfg.google.client_id = "abc.apps.googleusercontent.com".into();
-        cfg.backup.destination_folder_path = "/gDrive-Backup/laptop".into();
-        cfg.backup.exclude_globs.push("target/".into());
+        cfg.backup.source_mode = SourceMode::Folder;
+        cfg.backup.source_folder_id = "folder-id".into();
+        cfg.backup.source_folder_name = "Photos".into();
+        cfg.backup.destination_dir = PathBuf::from("/data/DriveBackup");
+        cfg.backup.exclude_globs.push("*.iso".into());
+        cfg.backup.max_file_size_mb = 512;
+        cfg.backup.workspace_export = WorkspaceExport::Skip;
         cfg.schedule.frequency = Frequency::Weekly;
         cfg.schedule.at = "03:30".into();
         cfg.schedule.weekday = "friday".into();
@@ -361,14 +449,17 @@ mod tests {
 
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.google.client_id, cfg.google.client_id);
+        assert_eq!(loaded.backup.source_mode, SourceMode::Folder);
+        assert_eq!(loaded.backup.source_folder_id, "folder-id");
         assert_eq!(
-            loaded.backup.destination_folder_path,
-            cfg.backup.destination_folder_path
+            loaded.backup.destination_dir,
+            PathBuf::from("/data/DriveBackup")
         );
         assert_eq!(loaded.schedule.frequency, Frequency::Weekly);
         assert_eq!(loaded.schedule.at, "03:30");
         assert_eq!(loaded.schedule.weekday, "friday");
-        assert!(loaded.backup.exclude_globs.contains(&"target/".to_string()));
+        assert_eq!(loaded.backup.workspace_export, WorkspaceExport::Skip);
+        assert!(loaded.backup.exclude_globs.contains(&"*.iso".to_string()));
     }
 
     #[test]
@@ -387,6 +478,15 @@ mod tests {
         cfg.schedule.frequency = Frequency::Weekly;
         cfg.schedule.weekday = "caturday".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn source_description_is_human_readable() {
+        let mut cfg = valid_config();
+        assert_eq!(cfg.backup.describe_source(), "All of My Drive");
+        cfg.backup.source_mode = SourceMode::Folder;
+        cfg.backup.source_folder_name = "Photos".into();
+        assert!(cfg.backup.describe_source().contains("Photos"));
     }
 
     #[test]

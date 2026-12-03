@@ -3,13 +3,20 @@
 //! Everything in this crate is free of Tauri/GTK/webkit dependencies so it can be
 //! unit-tested head-less on any machine (CI, servers, CI runners for Windows/macOS).
 //!
+//! # Direction of the data flow (mandatory, see README)
+//!
+//! **Google Drive is the source; a local folder is the destination.** Data only ever
+//! travels *downwards* (Drive → disk). Nothing is ever uploaded back to Drive.
+//!
 //! # Google Drive access policy (mandatory, see README)
 //!
-//! * The only OAuth scope used is `https://www.googleapis.com/auth/drive.file`.
-//! * Nothing in this crate deletes, trashes, unshares or overwrites content that the
-//!   app did not create — see [`drive::DriveClient`], which simply has no such method.
-//! * The only write path is *creating a new backup file/folder inside the destination
-//!   folder owned by the app*.
+//! * The only OAuth scope used is `https://www.googleapis.com/auth/drive.readonly`.
+//! * The Drive client performs **only** `GET` requests (`files.list`, `files.get`,
+//!   `files.get?alt=media`, `files.export`). There is no create/update/delete/copy/
+//!   permission method anywhere in this crate.
+//! * The only filesystem written to is the local destination folder (plus the app's own
+//!   config/state/history files). A file that disappears from Drive is never deleted
+//!   locally.
 
 pub mod auth;
 pub mod backup;
@@ -22,14 +29,18 @@ pub mod updater;
 
 pub use backup::{RunReport, RunRequest};
 pub use config::{Config, ConfigError, Frequency};
-pub use diff::{DiffPlan, FileFingerprint, FileVerdict};
-pub use drive::{DriveClient, DriveError, UploadOutcome};
+pub use diff::{DownloadPlan, DownloadTarget, RemoteEntry};
+pub use drive::{DownloadOutcome, DriveClient, DriveError};
 pub use scheduler::{next_run, NextRun};
 pub use state::{StateEntry, StateError, StateStore};
 pub use updater::{UpdateStatus, Updater};
 
 /// The one and only OAuth scope this application is allowed to request.
-pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+///
+/// `drive.readonly` grants read access to the user's whole Drive, which is exactly what
+/// a *source* of a backup needs. `drive.file` would be useless here (it only sees files
+/// the app itself created) and every other scope grants write access, which is forbidden.
+pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 
 /// Google OAuth endpoints (desktop-app client, loopback redirect).
 pub mod endpoints {
@@ -38,12 +49,18 @@ pub mod endpoints {
     pub const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 }
 
-/// Drive API endpoints.
+/// Drive API endpoints. All of them are used with HTTP `GET` only.
 pub mod drive_endpoints {
     pub const FILES: &str = "https://www.googleapis.com/drive/v3/files";
-    pub const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
     pub const ABOUT: &str = "https://www.googleapis.com/drive/v3/about";
 }
 
-/// Folder name used under the user's Drive root for all backups of this machine.
-pub const DEFAULT_DEST_PREFIX: &str = "gDrive-Backup";
+/// Drive mime type of a folder.
+pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// Mime type prefix shared by all Google-native (Workspace) documents.
+pub const GOOGLE_APPS_PREFIX: &str = "application/vnd.google-apps.";
+/// Drive mime type of a shortcut to another item.
+pub const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
+
+/// Default local destination folder name (used when the user has not picked one yet).
+pub const DEFAULT_DEST_DIR_NAME: &str = "DriveBackup";

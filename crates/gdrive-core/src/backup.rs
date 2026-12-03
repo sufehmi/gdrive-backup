@@ -1,8 +1,12 @@
-//! The backup engine: one *run* = scan → diff → upload.
+//! The backup engine: one *run* = **list → diff → download → verify**.
 //!
-//! This module is GUI-independent on purpose: the Tauri window, the scheduler
-//! and the head-less CLI (`gdrive-backup run --once`) all drive the very same
-//! code path, so a scheduled run behaves exactly like a manual one.
+//! Google Drive is the **source**, a local folder is the **destination**. This module
+//! never uploads anything; it only reads from Drive and writes into the local
+//! destination folder.
+//!
+//! This module is GUI-independent on purpose: the Tauri window, the scheduler and the
+//! head-less CLI (`gdrive-backup run --once`) all drive the very same code path, so a
+//! scheduled run behaves exactly like a manual one.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,10 +17,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::config::Config;
-use crate::diff::{self, FileFingerprint, ScanOptions};
-use crate::drive::{DriveClient, DriveError, FolderCache};
-use crate::state::{StateEntry, StateStore};
+use crate::config::{Config, SourceMode};
+use crate::diff::{self, DiffOptions, DownloadTarget, RemoteEntry};
+use crate::drive::{DriveClient, DriveError, DriveFile};
+use crate::state::StateStore;
 
 /// One progress event emitted while a run is in progress.
 #[derive(Debug, Clone, Serialize)]
@@ -57,10 +61,11 @@ impl Default for ProgressEvent {
 pub struct RunReport {
     pub started_at: String,
     pub finished_at: String,
-    pub files_uploaded: usize,
-    pub bytes_uploaded: u64,
+    pub files_downloaded: usize,
+    pub bytes_downloaded: u64,
     pub files_unchanged: usize,
-    pub files_missing_locally: usize,
+    /// Items that are no longer on Drive; their local copy was kept.
+    pub files_gone_from_drive: usize,
     pub errors: Vec<String>,
     pub status: String,
 }
@@ -71,17 +76,17 @@ impl RunReport {
         Self {
             started_at: now.clone(),
             finished_at: now,
-            files_uploaded: 0,
-            bytes_uploaded: 0,
+            files_downloaded: 0,
+            bytes_downloaded: 0,
             files_unchanged: 0,
-            files_missing_locally: 0,
+            files_gone_from_drive: 0,
             errors: Vec::new(),
             status: "Done".into(),
         }
     }
 }
 
-/// Shared, mutable bookkeeping while files are uploaded in parallel.
+/// Shared, mutable bookkeeping while files are downloaded in parallel.
 #[derive(Debug, Default)]
 struct ProgressState {
     files_done: usize,
@@ -111,9 +116,9 @@ pub struct RunRequest<'a> {
 ///
 /// * reads the settings from disk on every call (the caller passes the freshly
 ///   loaded [`Config`]),
-/// * locks the data directory so two jobs never upload the same file twice,
-/// * uploads only new/changed files (incremental),
-/// * never deletes anything on Drive.
+/// * locks the data directory so two jobs never download the same file twice,
+/// * downloads only items that are new or changed on Drive (incremental),
+/// * never deletes anything locally, and never writes anything to Drive.
 pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
     let RunRequest {
         drive,
@@ -135,73 +140,71 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
         .map_err(|e| format!("another backup job is already running: {e}"))?;
     let _lock_guard = lock;
 
-    // --- scan ---------------------------------------------------------------
+    // --- list ----------------------------------------------------------------
     report.started_at = chrono::Local::now().to_rfc3339();
     emit(
         progress.as_ref(),
         ProgressEvent {
-            status: "Scanning".into(),
-            message: "Scanning source folders".into(),
+            status: "Listing".into(),
+            message: "Listing files on Google Drive".into(),
             ..Default::default()
         },
     );
 
-    let opts = ScanOptions {
+    let destination_dir = config.backup.destination_dir.clone();
+    std::fs::create_dir_all(&destination_dir).map_err(|e| {
+        format!(
+            "cannot create the destination folder {}: {e}",
+            destination_dir.display()
+        )
+    })?;
+
+    let entries = list_source(drive, config).await?;
+
+    let options = DiffOptions {
         exclude_globs: config.backup.effective_excludes(),
-        follow_symlinks: config.backup.follow_symlinks,
         max_file_size_mb: config.backup.max_file_size_mb,
-        include_all: config.backup.include_all,
+        workspace_export: config.backup.workspace_export,
+        export_docs_mime: config.backup.export_docs_mime.clone(),
+        export_sheets_mime: config.backup.export_sheets_mime.clone(),
+        export_slides_mime: config.backup.export_slides_mime.clone(),
+        export_drawings_mime: config.backup.export_drawings_mime.clone(),
     };
 
-    let mut metas = Vec::new();
-    for source in &config.backup.sources {
-        let root_name = source
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "root".into());
-        let files = diff::scan_root(source, &root_name, &opts)
-            .map_err(|e| format!("cannot scan {}: {e}", source.display()))?;
-        metas.extend(files);
+    let plan = diff::build_plan(&entries, state, &options, &destination_dir);
+    report.files_unchanged = plan.unchanged.len();
+    report.files_gone_from_drive = plan.gone_from_drive.len();
+    for (id, reason) in &plan.skipped {
+        log::info!("skipping {id}: {reason:?}");
     }
 
-    let plan = diff::diff(&metas, state);
-    report.files_unchanged = plan.unchanged.len();
-    report.files_missing_locally = plan.missing_locally.len();
-
-    // --- upload --------------------------------------------------------------
+    // --- download ------------------------------------------------------------
     let total_bytes = plan.total_bytes;
-    let files_total = plan.uploads.len();
+    let files_total = plan.downloads.len();
     emit(
         progress.as_ref(),
         ProgressEvent {
-            status: "Uploading".into(),
+            status: "Downloading".into(),
             files_total,
             bytes_total: total_bytes,
             message: format!(
-                "{} file(s) to upload, {} unchanged, {} missing locally",
-                plan.uploads.len(),
+                "{} file(s) to download, {} unchanged, {} no longer on Drive (local copies kept)",
+                plan.downloads.len(),
                 plan.unchanged.len(),
-                plan.missing_locally.len()
+                plan.gone_from_drive.len()
             ),
             ..Default::default()
         },
     );
 
-    let dest_root = drive
-        .ensure_destination_root(&config.backup.destination_folder_path)
-        .await
-        .map_err(|e| format!("cannot prepare the destination folder: {e}"))?;
-
-    let folder_cache = Arc::new(tokio::sync::Mutex::new(FolderCache::default()));
     let progress_state = Arc::new(Mutex::new(ProgressState::default()));
-    let semaphore = Arc::new(Semaphore::new(config.backup.upload_concurrency.max(1)));
+    let semaphore = Arc::new(Semaphore::new(config.backup.download_concurrency.max(1)));
     let mut tasks = tokio::task::JoinSet::new();
 
-    for file in plan.uploads.clone() {
+    for target in plan.downloads.clone() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Pause: hold the run until the user resumes it.
         while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -211,12 +214,11 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
 
         let drive = drive.clone();
         let config = config.clone();
-        let folder_cache = folder_cache.clone();
         let progress_state = progress_state.clone();
         let cancel = cancel.clone();
         let semaphore = semaphore.clone();
-        let dest_root = dest_root.clone();
-        let min_interval = config.backup.min_upload_interval_ms;
+        let min_interval = config.backup.min_download_interval_ms;
+        let dest = destination_dir.clone();
 
         tasks.spawn(async move {
             let _permit = semaphore.acquire_owned().await;
@@ -226,20 +228,12 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
             if min_interval > 0 {
                 tokio::time::sleep(Duration::from_millis(min_interval)).await;
             }
-            let result = upload_one(
-                &drive,
-                &config,
-                &file,
-                &dest_root,
-                &folder_cache,
-                &progress_state,
-            )
-            .await;
+            let result = download_one(&drive, &config, &target, &dest, &progress_state).await;
             result.map(Some)
         });
     }
 
-    // Progress ticker: emits an update twice per second while uploads run.
+    // Progress ticker: emits an update twice per second while downloads run.
     let ticker_state = progress_state.clone();
     let ticker_cancel = cancel.clone();
     let ticker_pause = pause.clone();
@@ -274,7 +268,7 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
             } else if ticker_cancel.load(Ordering::Relaxed) {
                 "Cancelled"
             } else {
-                "Uploading"
+                "Downloading"
             };
             progress_cb(ProgressEvent {
                 status: status.into(),
@@ -294,18 +288,33 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
 
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok(Ok(Some((rel_path, entry, bytes)))) => {
-                state.upsert(&rel_path, entry);
-                report.files_uploaded += 1;
-                report.bytes_uploaded += bytes;
+            Ok(Ok(Some((target, outcome)))) => {
+                state.upsert(
+                    &target.drive_file_id,
+                    diff::state_entry_for(
+                        &target,
+                        outcome.local_sha256,
+                        outcome.local_md5,
+                        outcome.exported,
+                    ),
+                );
+                report.files_downloaded += 1;
+                report.bytes_downloaded += outcome.bytes;
             }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => report.errors.push(e),
-            Err(e) => report.errors.push(format!("upload task failed: {e}")),
+            Err(e) => report.errors.push(format!("download task failed: {e}")),
         }
     }
 
     ticker.abort();
+
+    // Items that disappeared from Drive: the local copy is kept, only the state
+    // entry is dropped so a re-created file would be downloaded again.
+    for id in &plan.gone_from_drive {
+        state.remove(id);
+    }
+
     state.save().map_err(|e| e.to_string())?;
 
     if cancel.load(Ordering::Relaxed) {
@@ -317,8 +326,8 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
 
     let message = if report.errors.is_empty() {
         format!(
-            "{} file(s) uploaded ({} byte), {} unchanged",
-            report.files_uploaded, report.bytes_uploaded, report.files_unchanged
+            "{} file(s) downloaded ({} byte), {} unchanged",
+            report.files_downloaded, report.bytes_downloaded, report.files_unchanged
         )
     } else {
         report.errors.join("; ")
@@ -327,9 +336,9 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
         progress.as_ref(),
         ProgressEvent {
             status: report.status.clone(),
-            files_done: report.files_uploaded,
+            files_done: report.files_downloaded,
             files_total,
-            bytes_done: report.bytes_uploaded,
+            bytes_done: report.bytes_downloaded,
             bytes_total: total_bytes,
             message,
             ..Default::default()
@@ -339,77 +348,252 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
     Ok(report)
 }
 
-/// Upload one file and return `(rel_path, state entry, bytes)`.
-async fn upload_one(
+/// Result of one downloaded item.
+#[derive(Debug, Clone)]
+pub struct ItemOutcome {
+    pub bytes: u64,
+    pub local_md5: String,
+    pub local_sha256: String,
+    pub exported: bool,
+}
+
+/// Download one item and return `(target, outcome)`.
+async fn download_one(
     drive: &DriveClient,
     config: &Config,
-    file: &FileFingerprint,
-    dest_root: &str,
-    folder_cache: &Arc<tokio::sync::Mutex<FolderCache>>,
+    target: &DownloadTarget,
+    destination_dir: &Path,
     progress_state: &Arc<Mutex<ProgressState>>,
-) -> Result<(String, StateEntry, u64), String> {
-    let parent_path = Path::new(&file.rel_path)
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-    let file_name = Path::new(&file.rel_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| file.rel_path.clone());
-
-    let parent_id = {
-        // An async mutex is used here: a std MutexGuard would not be Send and
-        // could not be held across the Drive API call.
-        let mut cache = folder_cache.lock().await;
-        drive
-            .ensure_folder_path(dest_root, &parent_path, &mut cache)
-            .await
-            .map_err(|e| format!("cannot create folder {parent_path}: {e}"))?
+) -> Result<(DownloadTarget, ItemOutcome), String> {
+    let exported = target.export_mime.is_some();
+    let final_path = if target.local_conflict {
+        // Never overwrite the user's local edits.
+        diff::conflict_path(destination_dir, &target.rel_path)
+    } else {
+        diff::local_path(destination_dir, &target.rel_path)
     };
 
-    let rel = file.rel_path.clone();
-    let size = file.size;
-    let progress_state = progress_state.clone();
+    // Downloads are written to a `.part` file and renamed only after verification.
+    let part_path = {
+        let mut p = final_path.clone().into_os_string();
+        p.push(".part");
+        PathBuf::from(p)
+    };
+
+    let drive_file = DriveFile {
+        id: target.drive_file_id.clone(),
+        name: target.name.clone(),
+        mime_type: target.mime_type.clone(),
+        md5_checksum: target.drive_md5.clone(),
+        size: Some(target.size.to_string()),
+        modified_time: target.modified_time.clone(),
+        ..Default::default()
+    };
+
+    let rel = target.rel_path.clone();
+    let size = target.size;
     let progress_state_cb = progress_state.clone();
 
-    let outcome = drive
-        .upload_file(&file.abs_path, &file_name, &parent_id, move |confirmed| {
-            let mut st = progress_state_cb.lock().expect("progress mutex");
-            st.current_file = rel.clone();
-            st.current_file_size = size;
-            st.current_file_bytes = confirmed;
-            st.bytes_done = st
-                .bytes_done
-                .saturating_sub(st.per_file.get(&rel).copied().unwrap_or(0))
-                + confirmed;
-            st.per_file.insert(rel.clone(), confirmed);
-        })
-        .await;
+    let callback = move |confirmed: u64| {
+        let mut st = progress_state_cb.lock().expect("progress mutex");
+        st.current_file = rel.clone();
+        st.current_file_size = size;
+        st.current_file_bytes = confirmed;
+        st.bytes_done = st
+            .bytes_done
+            .saturating_sub(st.per_file.get(&rel).copied().unwrap_or(0))
+            + confirmed;
+        st.per_file.insert(rel.clone(), confirmed);
+    };
+
+    let outcome = match &target.export_mime {
+        Some(mime) => {
+            drive
+                .export_file(&drive_file, mime, &part_path, callback)
+                .await
+        }
+        None => drive.download_file(&drive_file, &part_path, callback).await,
+    };
 
     match outcome {
         Ok(outcome) => {
+            // Verification (MD5) already happened inside the client. Now make the
+            // file visible under its final name.
+            if let Some(parent) = final_path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("{}: cannot create folder: {e}", target.rel_path))?;
+            }
+            tokio::fs::rename(&part_path, &final_path)
+                .await
+                .map_err(|e| format!("{}: cannot finalise the download: {e}", target.rel_path))?;
+
             {
                 let mut st = progress_state.lock().expect("progress mutex");
                 st.files_done += 1;
-                // bytes_done already includes the confirmed bytes of this file.
-                st.per_file.remove(&file.rel_path);
+                st.per_file.remove(&target.rel_path);
             }
-            let entry = diff::state_entry_for(file, outcome.file_id, outcome.drive_md5);
-            let _ = config; // permission metadata is attached at upload time
-            Ok((file.rel_path.clone(), entry, outcome.bytes))
+            let _ = config;
+            Ok((
+                target.clone(),
+                ItemOutcome {
+                    bytes: outcome.bytes,
+                    local_md5: outcome.local_md5,
+                    local_sha256: outcome.local_sha256,
+                    exported,
+                },
+            ))
         }
-        Err(e) => Err(describe_drive_error(&e, &file.rel_path)),
+        Err(e) => Err(describe_drive_error(&e, &target.rel_path)),
     }
+}
+
+/// Enumerate the configured source on Drive and turn it into relative paths.
+async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteEntry>, String> {
+    match config.backup.source_mode {
+        SourceMode::MyDrive => {
+            let root_id = drive.root_folder_id().await.unwrap_or_default();
+            let files = drive
+                .list_my_drive()
+                .await
+                .map_err(|e| format!("cannot list My Drive: {e}"))?;
+            Ok(entries_from_flat_listing(&files, &root_id))
+        }
+        SourceMode::Folder => {
+            let folder_id = config.backup.source_folder_id.trim();
+            let mut entries = Vec::new();
+            // Iterative walk so no recursive async boxing is needed.
+            let mut pending: Vec<(String, String)> = vec![(folder_id.to_string(), String::new())];
+            let mut visited: usize = 0;
+            while let Some((id, prefix)) = pending.pop() {
+                visited += 1;
+                if visited > 100_000 {
+                    return Err("the Drive source tree is unexpectedly large".into());
+                }
+                let children = drive
+                    .list_children(&id)
+                    .await
+                    .map_err(|e| format!("cannot list Drive folder {id}: {e}"))?;
+                for child in children {
+                    let rel = if prefix.is_empty() {
+                        diff::sanitize_component(&child.name)
+                    } else {
+                        format!("{}/{}", prefix, diff::sanitize_component(&child.name))
+                    };
+                    if child.is_folder() {
+                        pending.push((child.id.clone(), rel));
+                    } else if let Some(entry) = remote_entry(child, rel) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            Ok(entries)
+        }
+    }
+}
+
+/// Turn a flat `files.list` result into relative paths by walking the parent links.
+///
+/// `root_id` is the id of the source root (the "My Drive" root folder). Its own name
+/// is *not* part of the relative path — the backup root is the local destination
+/// folder, so a file directly under the Drive root lands at `<dest>/<name>`.
+fn entries_from_flat_listing(files: &[DriveFile], root_id: &str) -> Vec<RemoteEntry> {
+    let by_id: HashMap<&str, &DriveFile> = files.iter().map(|f| (f.id.as_str(), f)).collect();
+    let mut paths: HashMap<&str, String> = HashMap::new();
+
+    fn path_for<'a>(
+        id: &'a str,
+        root_id: &str,
+        by_id: &HashMap<&'a str, &'a DriveFile>,
+        paths: &mut HashMap<&'a str, String>,
+        depth: usize,
+    ) -> String {
+        if id == root_id {
+            return String::new();
+        }
+        if let Some(p) = paths.get(id) {
+            return p.clone();
+        }
+        // Guard against parent cycles (Drive should not have any, but be safe).
+        if depth > 100 {
+            return String::new();
+        }
+        let path = match by_id.get(id) {
+            Some(file) => {
+                let name = diff::sanitize_component(&file.name);
+                match file.parents.first() {
+                    Some(parent) if *parent != root_id && by_id.contains_key(parent.as_str()) => {
+                        let parent_path = path_for(parent, root_id, by_id, paths, depth + 1);
+                        if parent_path.is_empty() {
+                            name
+                        } else {
+                            format!("{parent_path}/{name}")
+                        }
+                    }
+                    // The root itself, or an item whose parent is not in the listing.
+                    _ => name,
+                }
+            }
+            None => String::new(),
+        };
+        paths.insert(id, path.clone());
+        path
+    }
+
+    let mut out = Vec::new();
+    for file in files {
+        if file.is_folder() || file.trashed {
+            continue;
+        }
+        let rel = path_for(&file.id, root_id, &by_id, &mut paths, 0);
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some(entry) = remote_entry(file.clone(), rel) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Convert a Drive item into a [`RemoteEntry`], skipping shortcuts and folders.
+fn remote_entry(file: DriveFile, rel_path: String) -> Option<RemoteEntry> {
+    if file.trashed || file.is_folder() {
+        return None;
+    }
+    // Shortcuts are not downloaded as-is: their target is what matters. They are
+    // skipped here and reported by the caller.
+    if file.is_shortcut() {
+        return None;
+    }
+    let name = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(file.name.as_str())
+        .to_string();
+    Some(RemoteEntry {
+        drive_file_id: file.id.clone(),
+        name,
+        rel_path,
+        size: file.size_bytes(),
+        modified_time: file.modified_time.clone(),
+        drive_md5: file.md5_checksum.clone(),
+        is_workspace_doc: file.is_google_native(),
+        mime_type: file.mime_type.clone(),
+    })
 }
 
 fn describe_drive_error(error: &DriveError, rel_path: &str) -> String {
     match error {
-        DriveError::NeedsReauth { .. } => format!(
-            "{rel_path}: Google authentication expired — sign in again"
-        ),
-        DriveError::Forbidden { body } => format!(
-            "{rel_path}: permission denied ({body}) — the app only writes inside its own destination folder"
-        ),
+        DriveError::NeedsReauth { .. } => {
+            format!("{rel_path}: Google authentication expired — sign in again")
+        }
+        DriveError::Forbidden { body } => {
+            format!("{rel_path}: permission denied by Drive ({body}); this item was skipped")
+        }
+        DriveError::NotFound { .. } => {
+            format!("{rel_path}: no longer available on Drive")
+        }
         other => format!("{rel_path}: {other}"),
     }
 }
@@ -472,5 +656,67 @@ pub fn process_alive(pid: u32) -> bool {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(id: &str, name: &str, parent: Option<&str>, folder: bool) -> DriveFile {
+        DriveFile {
+            id: id.into(),
+            name: name.into(),
+            mime_type: if folder {
+                crate::FOLDER_MIME.into()
+            } else {
+                "application/pdf".into()
+            },
+            parents: parent.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            size: Some("10".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn flat_listing_is_turned_into_a_tree() {
+        let files = vec![
+            file("root-id", "My Drive", None, true),
+            file("dir-a", "Photos", Some("root-id"), true),
+            file("file-1", "a.txt", Some("dir-a"), false),
+            file("file-2", "b.txt", Some("root-id"), false),
+        ];
+        let entries = entries_from_flat_listing(&files, "root-id");
+        let mut paths: Vec<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
+        paths.sort();
+        // The name of the Drive root is not part of the local path.
+        assert_eq!(paths, vec!["Photos/a.txt".to_string(), "b.txt".to_string()]);
+    }
+
+    #[test]
+    fn shortcuts_and_trashed_items_are_not_downloaded() {
+        let mut shortcut = file("s1", "link", Some("root-id"), false);
+        shortcut.mime_type = crate::SHORTCUT_MIME.into();
+        let mut trashed = file("t1", "old.txt", Some("root-id"), false);
+        trashed.trashed = true;
+        let files = vec![
+            file("root-id", "My Drive", None, true),
+            shortcut,
+            trashed,
+            file("f1", "keep.txt", Some("root-id"), false),
+        ];
+        let entries = entries_from_flat_listing(&files, "root-id");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "keep.txt");
+    }
+
+    #[test]
+    fn illegal_characters_are_sanitised_in_paths() {
+        let files = vec![
+            file("root-id", "My Drive", None, true),
+            file("f1", "a:b.txt", Some("root-id"), false),
+        ];
+        let entries = entries_from_flat_listing(&files, "root-id");
+        assert_eq!(entries[0].rel_path, "a_b.txt");
     }
 }

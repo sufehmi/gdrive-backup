@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "gDrive-Backup {}\n\nUSAGE:\n  gdrive-backup               open the desktop window\n  gdrive-backup run --once    run one incremental backup, head-less\n  gdrive-backup --version     print the version\n\nConfiguration: {}\nGoogle Drive access: read-only for existing content (scope drive.file).",
+            "gDrive-Backup {}\n\nUSAGE:\n  gdrive-backup               open the desktop window\n  gdrive-backup run --once    run one incremental backup, head-less\n  gdrive-backup --version     print the version\n\nConfiguration: {}\nDirection: Google Drive (source) -> local folder (destination), one way.\nGoogle Drive access: read-only (scope drive.readonly). Nothing is ever written to Drive.",
             env!("CARGO_PKG_VERSION"),
             gdrive_core::Config::default_path().display()
         );

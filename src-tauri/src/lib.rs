@@ -16,14 +16,14 @@ use gdrive_core::drive::DriveClient;
 use gdrive_core::scheduler;
 use gdrive_core::state::StateStore;
 use gdrive_core::updater::{self, Updater};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const REPO: &str = "sufehmi/gdrive-backup";
 
 /// History entry shown in the main window (and persisted to disk).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub started_at: String,
     pub finished_at: String,
@@ -38,13 +38,13 @@ impl From<&RunReport> for HistoryEntry {
         Self {
             started_at: r.started_at.clone(),
             finished_at: r.finished_at.clone(),
-            files: r.files_uploaded,
-            bytes: r.bytes_uploaded,
+            files: r.files_downloaded,
+            bytes: r.bytes_downloaded,
             status: r.status.clone(),
             message: if r.errors.is_empty() {
                 format!(
-                    "{} file(s) uploaded, {} unchanged, {} missing locally",
-                    r.files_uploaded, r.files_unchanged, r.files_missing_locally
+                    "{} file(s) downloaded, {} unchanged, {} no longer on Drive (local copies kept)",
+                    r.files_downloaded, r.files_unchanged, r.files_gone_from_drive
                 )
             } else {
                 r.errors.join("; ")
@@ -100,14 +100,27 @@ fn save_config(config: Config, state: State<'_, AppState>) -> Result<(), String>
 }
 
 #[tauri::command]
-fn validate_sources(paths: Vec<String>) -> Result<Vec<String>, String> {
-    let mut invalid = Vec::new();
-    for p in paths {
-        if !PathBuf::from(&p).is_dir() {
-            invalid.push(p);
-        }
+fn validate_destination(path: String) -> Result<(), String> {
+    // The local destination folder must exist (or be creatable) and be writable.
+    let path = PathBuf::from(path.trim());
+    if path.as_os_str().is_empty() {
+        return Err("choose a local destination folder first".into());
     }
-    Ok(invalid)
+    if path.exists() {
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()));
+        }
+        let probe = path.join(".gdrive-backup-write-test");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return Ok(());
+        }
+        return Err(format!("{} is not writable", path.display()));
+    }
+    match path.parent() {
+        Some(parent) if parent.exists() => Ok(()),
+        _ => Err(format!("{} does not exist yet", path.display())),
+    }
 }
 
 #[tauri::command]
@@ -223,7 +236,7 @@ async fn sign_in(app: AppHandle) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-        // Scope enforcement: only drive.file is acceptable.
+        // Scope enforcement: only drive.readonly is acceptable.
         tokens.enforce_scope_policy().map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
         secrets::store_tokens(&json).map_err(|e| e.to_string())?;
@@ -439,10 +452,34 @@ fn get_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> 
 }
 
 #[tauri::command]
-fn open_destination() -> Result<(), String> {
-    // Read-only navigation in the user's browser (Drive "My Drive").
-    open::that("https://drive.google.com/drive/my-drive")
-        .map_err(|e| format!("cannot open the browser: {e}"))
+fn open_backup_folder(state: State<'_, AppState>) -> Result<(), String> {
+    // Open the *local* destination folder in the OS file manager.
+    let config = Config::load(&state.config_path).map_err(|e| e.to_string())?;
+    let path = config.backup.destination_dir;
+    if !path.exists() {
+        return Err(format!(
+            "the backup folder {} does not exist yet",
+            path.display()
+        ));
+    }
+    open::that(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+#[tauri::command]
+fn open_source_in_drive(state: State<'_, AppState>) -> Result<(), String> {
+    // Read-only navigation in the user's browser: the Drive source folder.
+    let config = Config::load(&state.config_path).map_err(|e| e.to_string())?;
+    let url = if config.backup.source_mode == gdrive_core::config::SourceMode::Folder
+        && !config.backup.source_folder_id.trim().is_empty()
+    {
+        format!(
+            "https://drive.google.com/drive/folders/{}",
+            config.backup.source_folder_id.trim()
+        )
+    } else {
+        "https://drive.google.com/drive/my-drive".to_string()
+    };
+    open::that(url).map_err(|e| format!("cannot open the browser: {e}"))
 }
 
 // --------------------------------------------------------------------- update
@@ -607,11 +644,11 @@ pub fn run_headless() -> i32 {
         match backup::run_pass(request).await {
             Ok(report) => {
                 println!(
-                    "{}: {} file(s) uploaded, {} unchanged, {} missing locally",
+                    "{}: {} file(s) downloaded, {} unchanged, {} no longer on Drive (local copies kept)",
                     report.status,
-                    report.files_uploaded,
+                    report.files_downloaded,
                     report.files_unchanged,
-                    report.files_missing_locally
+                    report.files_gone_from_drive
                 );
                 if !report.errors.is_empty() {
                     for e in &report.errors {
@@ -638,7 +675,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
-            validate_sources,
+            validate_destination,
             pick_folder,
             set_client_secret,
             schedule_description,
@@ -652,7 +689,8 @@ pub fn run() {
             resume_backup,
             get_progress,
             get_history,
-            open_destination,
+            open_backup_folder,
+            open_source_in_drive,
             check_updates,
             apply_update,
         ])
@@ -663,7 +701,9 @@ pub fn run() {
             if let Ok(config) = Config::load(&state.config_path) {
                 if scheduler::should_run_on_start(&config.schedule, chrono::Local::now()) {
                     let app2 = handle.clone();
-                    let st = app2.state::<AppState>();
+                    // Mark the job as running and spawn it from the app state,
+                    // so the async block never borrows `app2`.
+                    let st = app.state::<AppState>();
                     st.running.store(true, Ordering::SeqCst);
                     let handle = st.runtime.spawn(async move {
                         let _ = run_backup(app2.clone()).await;
