@@ -337,7 +337,7 @@ $('btn-check-update').addEventListener('click', async () => {
 });
 $('btn-apply-update').addEventListener('click', async () => {
   try {
-    toast($('update-message'), 'Downloading and installing the update…');
+    toast($('update-message'), 'Starting the update — the application will restart automatically…');
     const res = await invoke('apply_update');
     toast($('update-message'), res.message || res.status, res.status === 'error');
     $('btn-apply-update').disabled = true;
@@ -345,6 +345,25 @@ $('btn-apply-update').addEventListener('click', async () => {
     toast($('update-message'), String(e), true);
   }
 });
+
+/**
+ * The update helper runs detached: the application exits before the download
+ * finishes, so the outcome is only known on the next start. Read it from the
+ * helper's status file and report it.
+ */
+async function showLastUpdateStatus() {
+  try {
+    const res = await invoke('last_update_status');
+    if (!res || !res.status) return;
+    if (res.status === 'updated') {
+      toast($('update-message'), `Updated to version ${res.latest_version}.`);
+    } else if (res.status === 'error') {
+      toast($('update-message'), `The last update failed: ${res.message || 'unknown error'}`, true);
+    }
+  } catch (e) {
+    // No status file yet — nothing to report.
+  }
+}
 
 /**
  * "Automatically install updates": when enabled, a newer version is installed
@@ -371,6 +390,7 @@ async function maybeAutoUpdate() {
     await refreshAuth();
     renderProgress(await invoke('get_progress'));
     await renderHistory();
+    await showLastUpdateStatus();
   } catch (e) {
     toast($('message'), `Initialisation failed: ${e}`, true);
   }

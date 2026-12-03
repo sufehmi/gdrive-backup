@@ -6,6 +6,6 @@
 # Contoh isi minimal:
 #   1.0.0
 #
-version=1.0.3
+version=1.0.4
 released_at=2026-12-03
-notes=Perbaikan: halaman rilis hanya memuat catatan versi berjalan; instruksi install sesuai aset rilis
+notes=Perbaikan: tombol Check for updates berfungsi di Linux, macOS dan Windows; helper embedded di dalam binary

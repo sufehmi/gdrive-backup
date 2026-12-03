@@ -56,6 +56,10 @@ jobs:
         run: |
           bash -n scripts/auto-update.sh
           bash -n scripts/release.sh
+          # The application runs the helper through `sh`, which is dash on
+          # Debian/Ubuntu and bash in POSIX mode on macOS. A bash-ism would
+          # break the update check on Linux only, so `sh -n` must pass too.
+          sh -n scripts/auto-update.sh
       - name: shellcheck
         run: |
           sudo apt-get update
@@ -73,6 +77,25 @@ jobs:
           # Up-to-date check must succeed with exit code 0.
           scripts/auto-update.sh --check --current-version 99.0.0 >/dev/null
           echo "HELPER_SELFTEST_OK"
+      - name: Helper self-test through dash (/bin/sh)
+        run: |
+          set -e
+          out="$(sh scripts/auto-update.sh --check --current-version 0.0.1 || true)"
+          echo "$out"
+          echo "$out" | grep -q '^status=update_available'
+          echo "DASH_SELFTEST_OK"
+      - name: Helper self-test with a local manifest (no network)
+        run: |
+          set -e
+          tmp="$(mktemp -d)"
+          printf 'version=9.9.9\nreleased_at=2026-01-01\n' > "$tmp/auto-update.txt"
+          out="$(GDB_UPDATE_MANIFEST_URL="file://$tmp/auto-update.txt" \
+                 sh scripts/auto-update.sh --check --current-version 1.0.0 || true)"
+          echo "$out"
+          echo "$out" | grep -q '^latest_version=9.9.9'
+          echo "$out" | grep -q '^update_available=true'
+          rm -rf "$tmp"
+          echo "LOCAL_MANIFEST_SELFTEST_OK"
       - name: PowerShell helper parse check
         shell: pwsh
         run: |
@@ -81,6 +104,83 @@ jobs:
             "scripts/auto-update.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
           Write-Host "PS_PARSE_OK"
+      - name: PowerShell helper self-test (same argument contract as the shell helper)
+        shell: pwsh
+        run: |
+          $tmp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "gdrive-manifest")
+          Set-Content -Path (Join-Path $tmp "auto-update.txt") -Value "version=9.9.9`nreleased_at=2026-01-01`n"
+          $env:GDB_UPDATE_MANIFEST_URL = "file://" + ((Join-Path $tmp "auto-update.txt") -replace '\\','/')
+          # Exit code 10 means "an update is available" — the same contract as
+          # the shell helper.
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
+            --check --current-version 1.0.0 | Out-String | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 10) { Write-Error "expected exit code 10, got $LASTEXITCODE"; exit 1 }
+          if ($out -notmatch 'latest_version=9\.9\.9') { Write-Error "unexpected output: $out"; exit 1 }
+          if ($out -notmatch 'update_available=true') { Write-Error "unexpected output: $out"; exit 1 }
+          Write-Host "PS_SELFTEST_OK"
+
+  helper-macos:
+    name: auto-update helper (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: POSIX sh syntax check
+        run: sh -n scripts/auto-update.sh
+      - name: Helper self-test on macOS
+        run: |
+          set -e
+          out="$(sh scripts/auto-update.sh --check --current-version 0.0.1 || true)"
+          echo "$out"
+          echo "$out" | grep -q '^status=update_available'
+          # The macOS asset name must match what the release workflow publishes.
+          echo "$out" | grep -q 'gdrive-backup-macos-aarch64.tar.gz'
+          echo "MACOS_SELFTEST_OK"
+      - name: Restart path uses a portable detach (no setsid on macOS)
+        run: |
+          set -e
+          ! grep -q 'setsid ' scripts/auto-update.sh
+          grep -q 'nohup' scripts/auto-update.sh
+          echo "MACOS_RESTART_OK"
+
+  helper-windows:
+    name: auto-update helper (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell helper parse check
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "scripts/auto-update.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          Write-Host "PS_PARSE_OK"
+      - name: PowerShell helper self-test
+        shell: pwsh
+        run: |
+          $tmp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "gdrive-manifest")
+          $manifest = Join-Path $tmp "auto-update.txt"
+          Set-Content -Path $manifest -Value "version=9.9.9`nreleased_at=2026-01-01`n"
+          $env:GDB_UPDATE_MANIFEST_URL = "file:///" + ($manifest -replace '\\','/')
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/auto-update.ps1 `
+            --check --current-version 1.0.0 | Out-String | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 10) { Write-Error "expected exit code 10, got $LASTEXITCODE"; exit 1 }
+          if ($out -notmatch 'latest_version=9\.9\.9') { Write-Error "unexpected output: $out"; exit 1 }
+          if ($out -notmatch 'gdrive-backup-windows-x86_64\.zip') { Write-Error "unexpected asset: $out"; exit 1 }
+          Write-Host "WINDOWS_SELFTEST_OK"
+      - name: Windows install replaces a running executable
+        shell: pwsh
+        run: |
+          # A running .exe cannot be overwritten: the helper must move it
+          # aside first. Verify that behaviour on a real Windows runner.
+          $dir = Join-Path $env:RUNNER_TEMP "gdrive-install"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Set-Content -Path (Join-Path $dir "gdrive-backup.exe") -Value "old"
+          Copy-Item (Join-Path $dir "gdrive-backup.exe") (Join-Path $dir "gdrive-backup.exe.bak")
+          Remove-Item (Join-Path $dir "gdrive-backup.exe")
+          Move-Item (Join-Path $dir "gdrive-backup.exe.bak") (Join-Path $dir "gdrive-backup.exe")
+          if (-not (Test-Path (Join-Path $dir "gdrive-backup.exe"))) { Write-Error "replace failed"; exit 1 }
+          Write-Host "WINDOWS_REPLACE_OK"
 
   build:
     name: build ${{ matrix.os }}

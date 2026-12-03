@@ -73,6 +73,27 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
+## 1.0.4
+
+### Fixed
+
+- **The "Check for updates" button now works on every platform.** The update
+  helpers are embedded in the application binary, so an installation that
+  contains only the executable no longer fails with
+  `helper script not found: auto-update.sh`.
+- The Linux and macOS helper is strict POSIX `sh`. It previously used
+  bash-only syntax, which `dash` — the `/bin/sh` of Debian and Ubuntu —
+  rejects, so the update check failed there while working on macOS.
+- The Windows helper now accepts the same arguments as the shell helper
+  (`--check`, `--current-version`, `--repo`, …) instead of PowerShell-style
+  names. The application sends one identical argument list on all platforms.
+- The update now runs detached: the helper waits for the application to exit
+  before replacing the binary, installs the new version, and starts the
+  application again. A running executable cannot be overwritten on Windows,
+  and this flow behaves identically on Linux and macOS.
+- The outcome of an update is written to a status file and shown in Settings
+  on the next start, so a failed update is no longer silent.
+
 ## 1.0.3
 
 ### Fixed

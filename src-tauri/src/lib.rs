@@ -570,7 +570,27 @@ async fn apply_update(app: AppHandle) -> Result<updater::UpdateStatus, String> {
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     let _ = app.emit("update-applied", result.clone());
+
+    // The update helper runs detached and waits for this process to exit
+    // before it replaces the binary — a running executable cannot be
+    // overwritten on Windows. Exiting here is what releases the file lock;
+    // the helper then installs the new version and starts the application
+    // again.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        app.exit(0);
+    });
+
     Ok(result)
+}
+
+/// Outcome of the last update attempt, read from the helper's status file.
+///
+/// The apply flow is detached: the application exits before the download
+/// finishes, so the result is only known on the next start.
+#[tauri::command]
+fn last_update_status() -> Option<updater::UpdateStatus> {
+    updater::last_update_status()
 }
 
 // ------------------------------------------------------------------- scheduler
@@ -746,6 +766,7 @@ pub fn run() {
             open_source_in_drive,
             check_updates,
             apply_update,
+            last_update_status,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

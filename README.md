@@ -94,6 +94,38 @@ scripts/auto-update.sh --apply \
 
 The previous binary is kept as `.bak` before being replaced.
 
+### One helper contract, three platforms
+
+The update mechanism is platform-specific in its implementation but identical in its
+interface, so the application sends the *same* argument list everywhere:
+
+| Platform | Helper | Interpreter |
+| --- | --- | --- |
+| Linux | `scripts/auto-update.sh` | `sh` (POSIX — `dash` on Debian/Ubuntu, `bash` on macOS) |
+| macOS | `scripts/auto-update.sh` | `sh` |
+| Windows | `scripts/auto-update.ps1` | `powershell` |
+
+- Both helpers accept exactly the same flags: `--check`, `--apply`, `--current-version`,
+  `--repo`, `--manifest-url`, `--asset-url`, `--asset-name`, `--checksums-url`, `--tag`,
+  `--install-dir`, `--wait-pid`, `--restart`, `--dry-run`.
+- Both helpers print the same `KEY=VALUE` block and use the same exit codes.
+- The helpers are **embedded into the binary** (`include_str!`) and materialised into a
+  temporary directory on demand. A download that contains only the executable therefore
+  still has a working update mechanism — no separate script file is required next to the
+  binary.
+- The shell helper is strict POSIX `sh`: it is executed through `sh`, and `dash` rejects
+  bash-only syntax (`<<<`, unguarded `set -o pipefail`).
+- On Windows the executable cannot be overwritten while it is running. The helper is
+  therefore started detached, waits for the application to exit (`--wait-pid`), replaces
+  the binary, and starts the application again. The same flow is used on Linux and macOS
+  so the behaviour is identical everywhere.
+- The outcome of every update attempt is written to a status file
+  (`gdrive-backup/update-last.txt` in the platform cache directory). Because the update
+  runs detached, the application reports the result on its next start.
+- The install directory must be writable. A system-wide location (`/usr/local/bin`,
+  `C:\Program Files\…`) needs administrator rights; the helper reports that clearly
+  instead of failing silently.
+
 ### Release asset naming
 
 ```

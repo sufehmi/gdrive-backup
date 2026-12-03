@@ -1,11 +1,25 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 #
 # gDrive-Backup — auto-update helper (Linux / macOS)
+#
+# shellcheck disable=SC3043  # `local` — supported by dash, bash, ksh and zsh
+# shellcheck disable=SC3040  # `set -o pipefail` — enabled only when available
+# shellcheck disable=SC2317  # cleanup/restart_app — invoked via trap
+# shellcheck disable=SC2329
+#
+# This file must stay POSIX-sh compatible: on Debian/Ubuntu `/bin/sh` is dash,
+# which rejects bash-isms such as here-strings (`<<<`) and `set -o pipefail`.
+# The application invokes this script through `sh`, so relying on bash-only
+# features breaks the whole update check on those systems. CI runs `sh -n`
+# against this file to keep it that way.
 #
 # Dipanggil oleh aplikasi (Rust/Tauri) melalui command:
 #     auto-update.sh --check
 #     auto-update.sh --apply --current-version 1.0.0 --install-dir /path/to/bin \
 #                    --asset-url <url> --wait-pid 1234 --restart /path/to/bin/gdrive-backup
+#
+# The argument contract is IDENTICAL to scripts/auto-update.ps1, so the
+# application passes the very same argument list on Linux, macOS and Windows.
 #
 # TUJUAN
 #   1. Membaca versi terbaru dari manifest:
@@ -14,6 +28,13 @@
 #   2. Membandingkan dengan versi lokal.
 #   3. Mengunduh asset rilis, memverifikasi SHA-256 dari checksums.txt,
 #      lalu memasang binary baru secara atomik.
+#
+# URUTAN PENTING
+#   Pada mode --apply, proses aplikasi waited (--wait-pid) DULUAN, sebelum
+#   unduhan apa pun. Alasannya: pada Windows file .exe yang sedang berjalan
+#   dikunci oleh sistem, jadi binary harus diganti SETELAH aplikasi keluar.
+#   Karena aplikasi keluar begitu helper ini dijalankan, semua jalur keluar
+#   (sukses maupun gagal) harus menjalankan ulang aplikasi.
 #
 # KONTRAK OUTPUT (stdout, satu KEY=VALUE per baris).
 # WAJIB identik dengan scripts/auto-update.ps1 agar sisi Rust mem-parsing
@@ -35,9 +56,15 @@
 # Environment override (dipakai sisi Rust / CI):
 #   GDB_UPDATE_REPO, GDB_UPDATE_MANIFEST_URL, GDB_UPDATE_ASSET_URL,
 #   GDB_UPDATE_CHECKSUMS_URL, GDB_UPDATE_TAG, GDB_CURRENT_VERSION,
-#   GDB_INSTALL_DIR, GDB_RESTART_PATH, GDB_WAIT_PID
-#
-set -euo pipefail
+#   GDB_INSTALL_DIR, GDB_RESTART_PATH, GDB_WAIT_PID, GDB_STATUS_FILE,
+#   GDB_SELF_CLEANUP
+
+set -eu
+# pipefail is a bash extension. Enable it when the shell has it, but never let
+# the attempt itself kill the script under dash (`set -e`).
+if (set -o pipefail) 2>/dev/null; then
+  set -o pipefail
+fi
 
 REPO="${GDB_UPDATE_REPO:-sufehmi/gdrive-backup}"
 MANIFEST_URL="${GDB_UPDATE_MANIFEST_URL:-}"
@@ -48,14 +75,83 @@ RELEASE_TAG="${GDB_UPDATE_TAG:-}"
 INSTALL_DIR="${GDB_INSTALL_DIR:-}"
 RESTART_PATH="${GDB_RESTART_PATH:-}"
 WAIT_PID="${GDB_WAIT_PID:-}"
+STATUS_FILE="${GDB_STATUS_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/gdrive-backup/update-last.txt}"
 
-CHECK_ONLY=0
+CHECK_ONLY=1
 DRY_RUN=0
 ASSET_NAME=""
 MESSAGE=""
+LATEST_VERSION=""
+TMPDIR_=""
+SELF_PATH="$0"
+APPLY_MODE=0
 
 log()  { printf '[auto-update] %s\n' "$*" >&2; }
 out()  { printf '%s\n' "$*"; }
+
+# ---------------------------------------------------------------- cleanup
+# The temporary download directory is always removed. When the application
+# materialised this script into a temporary directory (GDB_SELF_CLEANUP=1) the
+# script removes itself too — the application may already have exited by then,
+# so it cannot clean up afterwards.
+cleanup() {
+  if [ -n "$TMPDIR_" ] && [ -d "$TMPDIR_" ]; then
+    rm -rf "$TMPDIR_"
+  fi
+  if [ "${GDB_SELF_CLEANUP:-}" = "1" ] && [ -n "$SELF_PATH" ]; then
+    rm -f "$SELF_PATH" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+# --------------------------------------------------------------- restart app
+# Portable detach: `setsid` does not exist on macOS, so use nohup inside a
+# subshell. On macOS the executable lives inside the .app bundle, so launch it
+# through `open` to get a proper foreground application.
+restart_app() {
+  [ -n "$RESTART_PATH" ] || return 0
+  [ -x "$RESTART_PATH" ] || return 0
+  case "$RESTART_PATH" in
+    *.app/Contents/MacOS/*)
+      if command -v open >/dev/null 2>&1; then
+        APP_DIR="${RESTART_PATH%%/Contents/MacOS/*}"
+        ( nohup open -a "$APP_DIR" >/dev/null 2>&1 & ) || true
+        return 0
+      fi
+      ;;
+  esac
+  ( nohup "$RESTART_PATH" >/dev/null 2>&1 & ) || true
+}
+
+# ---------------------------------------------------------------- status file
+# The last outcome is written to a file so the application can show it on the
+# next start. A failed update must not be invisible: the application may have
+# exited already when the helper noticed the problem.
+write_status() {
+  local dir
+  dir="$(dirname "$STATUS_FILE")"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  {
+    printf 'status=%s\n' "${1:-}"
+    printf 'latest_version=%s\n' "${LATEST_VERSION:-}"
+    printf 'current_version=%s\n' "${CURRENT_VERSION:-}"
+    printf 'update_available=%s\n' "${UPDATE_AVAILABLE:-false}"
+    printf 'message=%s\n' "${MESSAGE:-}"
+  } > "$STATUS_FILE" 2>/dev/null || true
+}
+
+# Every exit path goes through finish(): it writes the status file and, in
+# apply mode, restarts the application. The application has already exited by
+# that point (the helper waited for it), so the user must never be left
+# without a running application.
+finish() {
+  local code="$1"
+  write_status "${2:-error}"
+  if [ "$APPLY_MODE" -eq 1 ]; then
+    restart_app
+  fi
+  exit "$code"
+}
 
 die() {
   MESSAGE="$1"
@@ -67,7 +163,7 @@ die() {
   out "sha256="
   out "message=$MESSAGE"
   log "ERROR: $MESSAGE"
-  exit 1
+  finish 1 error
 }
 
 usage() {
@@ -121,35 +217,31 @@ while [ $# -gt 0 ]; do
 done
 
 # ------------------------------------------------------------------ utilitas
-LATEST_VERSION=""
 
 detect_platform() {
-  local os arch
-  os="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-  arch="$(uname -m 2>/dev/null)"
-  case "$arch" in
-    x86_64|amd64) arch="x86_64" ;;
-    aarch64|arm64) arch="aarch64" ;;
-    armv7l|armv8l) arch="armv7" ;;
+  # POSIX-safe split into the two globals OS and ARCH.
+  OS="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  ARCH="$(uname -m 2>/dev/null)"
+  case "$ARCH" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    aarch64|arm64) ARCH="aarch64" ;;
+    armv7l|armv8l) ARCH="armv7" ;;
   esac
-  printf '%s %s' "$os" "$arch"
 }
 
 default_asset_name() {
-  local os arch
-  read -r os arch <<<"$(detect_platform)"
-  case "$os" in
-    linux)              printf 'gdrive-backup-linux-%s.tar.gz'  "$arch" ;;
-    darwin)             printf 'gdrive-backup-macos-%s.tar.gz'  "$arch" ;;
-    mingw*|msys*|cygwin*) printf 'gdrive-backup-windows-%s.zip' "$arch" ;;
-    *)                  printf 'gdrive-backup-%s-%s.tar.gz'      "$os" "$arch" ;;
+  detect_platform
+  case "$OS" in
+    linux)              printf 'gdrive-backup-linux-%s.tar.gz'  "$ARCH" ;;
+    darwin)             printf 'gdrive-backup-macos-%s.tar.gz'  "$ARCH" ;;
+    mingw*|msys*|cygwin*) printf 'gdrive-backup-windows-%s.zip' "$ARCH" ;;
+    *)                  printf 'gdrive-backup-%s-%s.tar.gz'      "$OS" "$ARCH" ;;
   esac
 }
 
 binary_name_in_archive() {
-  local os arch
-  read -r os arch <<<"$(detect_platform)"
-  case "$os" in
+  detect_platform
+  case "$OS" in
     mingw*|msys*|cygwin*) printf 'gdrive-backup.exe' ;;
     *) printf 'gdrive-backup' ;;
   esac
@@ -194,13 +286,18 @@ http_get() {
 http_get_text() {
   # http_get_text <url> -> stdout
   local url="$1"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --retry-delay 2 "$url"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -O - "$url"
-  else
-    die "curl atau wget tidak tersedia"
-  fi
+  case "$url" in
+    file://*) cat "${url#file://}" ;;
+    *)
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --retry-delay 2 "$url"
+      elif command -v wget >/dev/null 2>&1; then
+        wget -q -O - "$url"
+      else
+        die "curl atau wget tidak tersedia"
+      fi
+      ;;
+  esac
 }
 
 # ------------------------------------------------------------- manifest logic
@@ -243,7 +340,29 @@ resolve_install_dir() {
   printf '%s' "$self"
 }
 
+# Tunggu proses aplikasi keluar. Wajib di Windows: file .exe yang sedang
+# berjalan tidak dapat ditimpa sebelum prosesnya selesai.
+wait_for_app_exit() {
+  [ -n "$WAIT_PID" ] || return 0
+  log "menunggu proses ${WAIT_PID} keluar..."
+  i=0
+  while kill -0 "$WAIT_PID" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 60 ]; then
+      die "proses ${WAIT_PID} tidak keluar dalam 60 detik"
+    fi
+    sleep 1
+  done
+  log "proses ${WAIT_PID} sudah keluar"
+}
+
 # ------------------------------------------------------------------ main flow
+if [ "$CHECK_ONLY" -eq 0 ]; then
+  APPLY_MODE=1
+  # Aplikasi keluar sebelum helper menimpa binary-nya.
+  wait_for_app_exit
+fi
+
 fetch_latest_version
 [ -n "$LATEST_VERSION" ] || die "versi terbaru tidak ditemukan di manifest"
 
@@ -259,14 +378,16 @@ fi
 CMP="$(version_cmp "$LATEST_VERSION" "$CURRENT_VERSION")"
 
 if [ "$CMP" -le 0 ]; then
+  MESSAGE="aplikasi sudah versi terbaru"
+  UPDATE_AVAILABLE=false
   out "status=up_to_date"
   out "latest_version=$LATEST_VERSION"
   out "current_version=$CURRENT_VERSION"
   out "update_available=false"
   out "asset_url="
   out "sha256="
-  out "message=aplikasi sudah versi terbaru"
-  exit 0
+  out "message=$MESSAGE"
+  finish 0 up_to_date
 fi
 
 # tentukan asset
@@ -279,21 +400,21 @@ fi
 [ -n "$CHECKSUMS_URL" ] || CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/checksums.txt"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
+  MESSAGE="versi ${LATEST_VERSION} tersedia"
+  UPDATE_AVAILABLE=true
   out "status=update_available"
   out "latest_version=$LATEST_VERSION"
   out "current_version=$CURRENT_VERSION"
   out "update_available=true"
   out "asset_url=$ASSET_URL"
   out "sha256="
-  out "message=versi ${LATEST_VERSION} tersedia"
+  out "message=$MESSAGE"
+  write_status "update_available"
   exit 10
 fi
 
 log "mengunduh ${ASSET_URL}"
 TMPDIR_="$(mktemp -d)"
-# shellcheck disable=SC2317,SC2329  # invoked indirectly through the EXIT trap
-cleanup() { rm -rf "$TMPDIR_"; }
-trap cleanup EXIT
 
 ARCHIVE="$TMPDIR_/asset.bin"
 http_get "$ASSET_URL" "$ARCHIVE" || die "gagal mengunduh asset: $ASSET_URL"
@@ -333,55 +454,61 @@ esac
 NEW_BIN="$(find "$EXTRACT_DIR" -type f -name "$BIN_IN_ARCHIVE" | head -1)"
 [ -n "$NEW_BIN" ] || die "binary '${BIN_IN_ARCHIVE}' tidak ditemukan di dalam arsip"
 
-# tunggu proses aplikasi keluar (penting di Windows, aman di Unix)
-if [ -n "$WAIT_PID" ]; then
-  log "menunggu proses ${WAIT_PID} keluar..."
-  for _ in $(seq 1 120); do
-    kill -0 "$WAIT_PID" 2>/dev/null || break
-    sleep 0.5
-  done
-  if kill -0 "$WAIT_PID" 2>/dev/null; then
-    die "proses ${WAIT_PID} tidak keluar dalam 60 detik"
-  fi
-fi
-
 DEST_DIR="$(resolve_install_dir)"
 DEST_BIN="${DEST_DIR}/${BIN_IN_ARCHIVE}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
+  MESSAGE="dry-run: akan memasang ke ${DEST_BIN}"
+  UPDATE_AVAILABLE=true
   out "status=ok"
   out "latest_version=$LATEST_VERSION"
   out "current_version=$CURRENT_VERSION"
   out "update_available=true"
   out "asset_url=$ASSET_URL"
   out "sha256=$ACTUAL_SHA"
-  out "message=dry-run: akan memasang ke ${DEST_BIN}"
-  exit 0
+  out "message=$MESSAGE"
+  write_status "ok"
+  finish 0 ok
 fi
 
-mkdir -p "$DEST_DIR"
+if ! mkdir -p "$DEST_DIR" 2>/dev/null; then
+  die "tidak dapat membuat direktori ${DEST_DIR} (butuh hak administrator?)"
+fi
 if [ -f "$DEST_BIN" ]; then
-  cp -p "$DEST_BIN" "${DEST_BIN}.bak" || true
+  cp -p "$DEST_BIN" "${DEST_BIN}.bak" 2>/dev/null || true
 fi
 
 # pasang secara atomik: tulis di direktori yang sama lalu rename
 STAGE="${DEST_BIN}.new.$$"
-cp "$NEW_BIN" "$STAGE"
-chmod 0755 "$STAGE"
-mv -f "$STAGE" "$DEST_BIN"
+if ! cp "$NEW_BIN" "$STAGE" 2>/dev/null; then
+  die "tidak dapat menulis ke ${STAGE} (butuh hak administrator?)"
+fi
+chmod 0755 "$STAGE" 2>/dev/null || true
+if ! mv -f "$STAGE" "$DEST_BIN" 2>/dev/null; then
+  rm -f "$STAGE" 2>/dev/null || true
+  die "gagal mengganti binary ${DEST_BIN} (butuh hak administrator?)"
+fi
 log "terpasang: ${DEST_BIN} (v${LATEST_VERSION})"
 
-# jalankan ulang aplikasi bila diminta
-if [ -n "$RESTART_PATH" ] && [ -x "$RESTART_PATH" ]; then
-  log "menjalankan ulang ${RESTART_PATH}"
-  ( setsid "$RESTART_PATH" >/dev/null 2>&1 & ) || true
-fi
+# pada macOS binary berada di dalam bundle .app yang ditandatangani;
+# menimpanya membatalkan tanda tangan, jadi tanda tangan ulang secara ad-hoc
+case "$DEST_BIN" in
+  *.app/Contents/MacOS/*)
+    if command -v codesign >/dev/null 2>&1; then
+      APP_DIR="${DEST_BIN%%/Contents/MacOS/*}"
+      codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || \
+        log "PERINGATAN: gagal menandatangani ulang ${APP_DIR}"
+    fi
+    ;;
+esac
 
+MESSAGE="update selesai ke versi ${LATEST_VERSION}"
+UPDATE_AVAILABLE=false
 out "status=updated"
 out "latest_version=$LATEST_VERSION"
 out "current_version=$CURRENT_VERSION"
 out "update_available=false"
 out "asset_url=$ASSET_URL"
 out "sha256=$ACTUAL_SHA"
-out "message=update selesai ke versi ${LATEST_VERSION}"
-exit 0
+out "message=$MESSAGE"
+finish 0 updated
