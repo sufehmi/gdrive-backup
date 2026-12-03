@@ -138,7 +138,7 @@ jobs:
             apt-get install -y \
               libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
               librsvg2-dev patchelf libssl-dev build-essential curl wget file \
-              libxdo-dev ca-certificates
+              libxdo-dev ca-certificates lld
             # The container image ships no Rust toolchain, so install one.
             export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
             export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
@@ -149,6 +149,8 @@ jobs:
             cargo --version
             # opt-level 2 keeps the emulated (QEMU) build within the job budget.
             export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+            # GNU ld segfaults under QEMU user-mode emulation; LLVM's lld works.
+            export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
             cargo build --release -p gdrive-backup
             mkdir -p dist
             cp target/release/gdrive-backup dist/gdrive-backup
@@ -188,7 +190,7 @@ jobs:
             # A "<version>-arm" tag rebuilds only the aarch64 Linux asset and
             # appends it to the release of "<version>".
             case "$TAG" in
-              *-arm) TAG="${TAG%-arm}" ;;
+              *-arm*) TAG="${TAG%%-arm*}" ;;
             esac
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -236,7 +238,7 @@ jobs:
           else
             TAG="${{ github.ref_name }}"
             case "$TAG" in
-              *-arm) TAG="${TAG%-arm}" ;;
+              *-arm*) TAG="${TAG%%-arm*}" ;;
             esac
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
