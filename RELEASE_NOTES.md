@@ -35,6 +35,61 @@ First release of the desktop application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
-### Platforms
+### Platforms and downloads
 
-Windows, macOS and Linux (x86_64 and aarch64).
+Windows, macOS (Apple Silicon and Intel) and Linux (x86_64 and aarch64).
+
+| File | Platform |
+|---|---|
+| `gdrive-backup-macos-aarch64.tar.gz` | macOS Apple Silicon (M1/M2/M3/M4) — command-line binary |
+| `gdrive-backup-macos-aarch64-app.zip` | macOS Apple Silicon — double-clickable `.app` |
+| `gdrive-backup-macos-x86_64.tar.gz` | macOS Intel — command-line binary |
+| `gdrive-backup-macos-x86_64-app.zip` | macOS Intel — double-clickable `.app` |
+| `gdrive-backup-linux-x86_64.tar.gz` | Linux x86_64 (plus a `.deb` package) |
+| `gdrive-backup-linux-aarch64.tar.gz` | Linux aarch64 / ARM64 (Raspberry Pi, ARM servers) |
+| `gdrive-backup-windows-x86_64.zip` | Windows x86_64 (plus an `.msi` installer) |
+| `checksums.txt` | SHA-256 of every asset above |
+
+Verify a download before running it:
+
+```bash
+sha256sum -c checksums.txt
+```
+
+### Install on macOS
+
+The `.app` bundle is unsigned, so Gatekeeper blocks the first launch. Either move it to
+`/Applications` and open it once via right-click → **Open**, or clear the quarantine flag:
+
+```bash
+unzip gdrive-backup-macos-aarch64-app.zip
+xattr -dr com.apple.quarantine ~/Downloads/gDrive-Backup.app
+mv ~/Downloads/gDrive-Backup.app /Applications/
+open /Applications/gDrive-Backup.app
+```
+
+The command-line variant is a single binary:
+
+```bash
+tar -xzf gdrive-backup-macos-aarch64.tar.gz
+chmod +x gdrive-backup
+./gdrive-backup
+```
+
+### Install on Linux
+
+```bash
+tar -xzf gdrive-backup-linux-x86_64.tar.gz
+chmod +x gdrive-backup
+./gdrive-backup
+```
+
+On Debian/Ubuntu x86_64 the `.deb` package is also provided:
+
+```bash
+sudo apt install ./gdrive-backup_1.0.0_amd64.deb
+```
+
+The aarch64 build needs the WebKitGTK runtime on the target machine
+(`libwebkit2gtk-4.1-0`, `libgtk-3-0`); install them with the package manager of your
+distribution before starting the application.

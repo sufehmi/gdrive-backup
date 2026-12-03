@@ -12,42 +12,223 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  release:
-    name: publish ${{ github.ref_name }}
-    runs-on: ubuntu-latest
+  # Build the platforms that have a native runner. Each job produces the release
+  # assets for its own target and uploads them as a workflow artifact.
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bundle: deb
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundle: app
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundle: app
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: msi
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
-      - name: Install system dependencies
+          key: ${{ matrix.target }}
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf libssl-dev build-essential curl wget file libxdo-dev
+            librsvg2-dev patchelf libssl-dev build-essential curl wget file \
+            libxdo-dev
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-      - name: Build Linux bundle
-        run: cargo tauri build --target x86_64-unknown-linux-gnu --bundles deb
+      - name: Build
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }}
       - name: Collect assets
+        shell: bash
         run: |
           set -euo pipefail
+          TARGET="${{ matrix.target }}"
           mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/gdrive-backup dist/gdrive-backup
-          tar -czf dist/gdrive-backup-linux-x86_64.tar.gz -C dist gdrive-backup
-          cp target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb dist/ || true
-          ( cd dist && sha256sum ./*.tar.gz > checksums.txt )
-          cat dist/checksums.txt
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              cp "target/$TARGET/release/gdrive-backup" dist/gdrive-backup
+              tar -czf dist/gdrive-backup-linux-x86_64.tar.gz -C dist gdrive-backup
+              rm -f dist/gdrive-backup
+              cp target/$TARGET/release/bundle/deb/*.deb dist/ || true
+              ;;
+            aarch64-apple-darwin)
+              cp "target/$TARGET/release/gdrive-backup" dist/gdrive-backup
+              tar -czf dist/gdrive-backup-macos-aarch64.tar.gz -C dist gdrive-backup
+              rm -f dist/gdrive-backup
+              APP="$(ls -d target/$TARGET/release/bundle/macos/*.app | head -1)"
+              codesign --force --deep --sign - "$APP" || true
+              ditto -c -k --sequesterRsrc --keepParent "$APP" \
+                dist/gdrive-backup-macos-aarch64-app.zip
+              ;;
+            x86_64-apple-darwin)
+              cp "target/$TARGET/release/gdrive-backup" dist/gdrive-backup
+              tar -czf dist/gdrive-backup-macos-x86_64.tar.gz -C dist gdrive-backup
+              rm -f dist/gdrive-backup
+              APP="$(ls -d target/$TARGET/release/bundle/macos/*.app | head -1)"
+              codesign --force --deep --sign - "$APP" || true
+              ditto -c -k --sequesterRsrc --keepParent "$APP" \
+                dist/gdrive-backup-macos-x86_64-app.zip
+              ;;
+            x86_64-pc-windows-msvc)
+              cp "target/$TARGET/release/gdrive-backup.exe" dist/
+              7z a -tzip dist/gdrive-backup-windows-x86_64.zip dist/gdrive-backup.exe
+              rm -f dist/gdrive-backup.exe
+              cp target/$TARGET/release/bundle/msi/*.msi dist/ || true
+              ;;
+            *)
+              echo "target tidak dikenal: $TARGET" >&2
+              exit 1
+              ;;
+          esac
+          ls -la dist
+      - uses: actions/upload-artifact@v4
         with:
-          name: gDrive-Backup ${{ github.ref_name }}
+          name: asset-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # aarch64 Linux has no native runner, so it is built inside an emulated
+  # aarch64 container. That is slow, which is why it does not block the release.
+  build-linux-aarch64:
+    name: build linux-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in emulated aarch64 container
+        uses: uraimo/run-on-arch-action@v2
+        with:
+          arch: aarch64
+          distro: ubuntu_latest
+          githubToken: ${{ github.token }}
+          toolchain: stable
+          cachePath: target
+          run: |
+            apt-get update
+            apt-get install -y \
+              libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+              librsvg2-dev patchelf libssl-dev build-essential curl wget file \
+              libxdo-dev
+            cargo build --release -p gdrive-backup
+            mkdir -p dist
+            cp target/release/gdrive-backup dist/gdrive-backup
+            chmod 0755 dist/gdrive-backup
+            tar -czf dist/gdrive-backup-linux-aarch64.tar.gz -C dist gdrive-backup
+            rm -f dist/gdrive-backup
+            ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-linux-aarch64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="v${{ inputs.version }}"
+            if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+              git tag -a "$TAG" -m "Release $TAG"
+              git push origin "$TAG"
+            fi
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: dist
+      - name: checksums.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          FILES="$(ls -1 | grep -v '^checksums.txt$' || true)"
+          if [ -z "$FILES" ]; then
+            echo "tidak ada asset untuk dipublikasikan" >&2
+            exit 1
+          fi
+          sha256sum $FILES > checksums.txt
+          cat checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: gDrive-Backup ${{ steps.meta.outputs.tag }}
           body_path: RELEASE_NOTES.md
           files: |
-            dist/*.tar.gz
+            dist/*
+          fail_on_unmatched_files: false
+
+  # Appends the aarch64 Linux asset once its (slow, emulated) build finishes.
+  publish-linux-aarch64:
+    name: publish linux-aarch64 asset
+    needs: [publish, build-linux-aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="v${{ inputs.version }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: dist
+      - name: checksums.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          FILES="$(ls -1 | grep -v '^checksums.txt$' || true)"
+          sha256sum $FILES > checksums.txt
+          cat checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            dist/gdrive-backup-linux-aarch64.tar.gz
             dist/checksums.txt
-            dist/*.deb
+          overwrite_files: true
           fail_on_unmatched_files: false
