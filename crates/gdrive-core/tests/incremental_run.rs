@@ -177,6 +177,92 @@ async fn a_file_removed_on_drive_keeps_its_local_copy() {
 }
 
 #[tokio::test]
+async fn workspace_documents_land_on_disk_as_opendocument_files() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let destination = dir.path().join("DriveBackup");
+
+    let mock = MockDrive::start(vec![
+        MockItem::folder("root", "My Drive", "root"),
+        MockItem::google_doc("g-doc", "Budget", "root"),
+        MockItem::google_native(
+            "g-sheet",
+            "Figures",
+            "root",
+            "application/vnd.google-apps.spreadsheet",
+        ),
+        MockItem::google_native(
+            "g-slides",
+            "Deck",
+            "root",
+            "application/vnd.google-apps.presentation",
+        ),
+    ]);
+    let client = DriveClient::new(reqwest::Client::new(), "test-token")
+        .with_base_urls(&mock.api_base(), &mock.about_base());
+
+    let config = test_config(&destination);
+    let state_path = dir.path().join("state.json");
+    let lock_path = dir.path().join("run.lock");
+
+    let mut state = StateStore::load(&state_path).expect("load state");
+    let report = run_once(&client, &config, &mut state, &lock_path)
+        .await
+        .expect("run");
+    assert_eq!(
+        report.files_downloaded, 3,
+        "all three documents are exported"
+    );
+    assert_eq!(report.errors, Vec::<String>::new(), "no errors expected");
+
+    // The files exist on disk under the OpenDocument extensions.
+    for name in ["Budget.odt", "Figures.ods", "Deck.odp"] {
+        assert!(
+            destination.join(name).exists(),
+            "{name} must exist in the destination folder"
+        );
+    }
+    // No Microsoft Office file was produced.
+    for name in ["Budget.docx", "Figures.xlsx", "Deck.pptx"] {
+        assert!(
+            !destination.join(name).exists(),
+            "{name} must not be produced any more"
+        );
+    }
+    // The exported bytes are the ones Drive returned.
+    assert_eq!(
+        std::fs::read(destination.join("Budget.odt")).unwrap(),
+        b"fake exported document"
+    );
+
+    // The export request asked Drive for the OpenDocument mime type.
+    let exports: Vec<_> = mock
+        .captured()
+        .into_iter()
+        .filter(|r| r.path.ends_with("/export"))
+        .collect();
+    assert_eq!(exports.len(), 3, "three export requests expected");
+    for request in &exports {
+        assert!(
+            request.query.contains("vnd.oasis.opendocument"),
+            "export must ask for an OpenDocument type, got: {}",
+            request.query
+        );
+        assert!(
+            !request.query.contains("openxmlformats"),
+            "no Microsoft Office type may be requested: {}",
+            request.query
+        );
+    }
+
+    // A second run must not export anything again.
+    let mut state = StateStore::load(&state_path).expect("reload state");
+    let report = run_once(&client, &config, &mut state, &lock_path)
+        .await
+        .expect("second run");
+    assert_eq!(report.files_downloaded, 0, "nothing is exported twice");
+}
+
+#[tokio::test]
 async fn a_single_folder_source_is_downloaded_with_its_structure() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let destination = dir.path().join("DriveBackup");

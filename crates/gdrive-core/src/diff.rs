@@ -332,10 +332,32 @@ pub enum Verdict {
 
 /// Decide what to do with a single remote item.
 pub fn verdict_for(entry: &RemoteEntry, previous: Option<&StateEntry>) -> Verdict {
+    verdict_for_export(entry, previous, None)
+}
+
+/// The same decision, but aware of the format a Workspace document is
+/// exported to.
+///
+/// A document that was exported to one format and is now configured for
+/// another has to be exported again, even when nothing changed on Drive:
+/// the local copy is still in the old format. The stored `exported_mime`
+/// tells the two apart.
+pub fn verdict_for_export(
+    entry: &RemoteEntry,
+    previous: Option<&StateEntry>,
+    export_mime: Option<&str>,
+) -> Verdict {
     let previous = match previous {
         Some(p) => p,
         None => return Verdict::Download,
     };
+
+    // The export format changed → the local copy is in the wrong format.
+    if let Some(mime) = export_mime {
+        if previous.exported_mime.as_deref() != Some(mime) {
+            return Verdict::Download;
+        }
+    }
 
     // Certainty first: the content hash decides, not the timestamp.
     if let (Some(current_md5), Some(prev_md5)) = (&entry.drive_md5, &previous.drive_md5) {
@@ -344,7 +366,13 @@ pub fn verdict_for(entry: &RemoteEntry, previous: Option<&StateEntry>) -> Verdic
         }
     } else if entry.size == previous.size
         && entry.modified_time == previous.modified_time
-        && entry.size > 0
+        // A zero size is only meaningful for a real file: an empty file must
+        // not be taken for "unchanged" just because it is empty. A Google
+        // Workspace document is different — Drive reports no size and no
+        // checksum for it, so its modification time is the only signal there
+        // is. Without this, every document would be exported again on every
+        // single run.
+        && (entry.size > 0 || entry.is_workspace_doc)
     {
         return Verdict::Unchanged;
     }
@@ -429,7 +457,7 @@ pub fn build_plan(
         let rel_path = unique_rel_path(&rel_path, &entry.drive_file_id, &mut taken);
         let previous = state.get(&entry.drive_file_id);
 
-        match verdict_for(entry, previous) {
+        match verdict_for_export(entry, previous, export_mime.as_deref()) {
             Verdict::Unchanged => {
                 plan.unchanged.push(entry.drive_file_id.clone());
             }
@@ -690,6 +718,7 @@ pub fn state_entry_for(
         local_sha256,
         local_md5,
         exported,
+        exported_mime: target.export_mime.clone(),
         downloaded_at: Some(chrono::Utc::now()),
     }
 }
@@ -711,6 +740,7 @@ pub fn state_entry_for_entry(
         local_sha256,
         local_md5,
         exported: false,
+        exported_mime: None,
         downloaded_at: Some(chrono::Utc::now()),
     }
 }
@@ -982,6 +1012,61 @@ mod tests {
             );
             assert_eq!(plan.downloads[0].rel_path, format!("Doc.{expected_ext}"));
         }
+    }
+
+    #[test]
+    fn a_changed_export_format_forces_a_new_export() {
+        let mut doc = entry("id-doc", "Budget", 0, None);
+        doc.mime_type = "application/vnd.google-apps.document".into();
+        doc.is_workspace_doc = true;
+
+        let mut previous = StateEntry {
+            drive_file_id: doc.drive_file_id.clone(),
+            rel_path: "Budget.odt".into(),
+            size: 0,
+            modified_time: doc.modified_time.clone(),
+            drive_md5: None,
+            local_sha256: "a".repeat(64),
+            local_md5: "b".repeat(32),
+            exported: true,
+            exported_mime: Some("application/vnd.oasis.opendocument.text".into()),
+            downloaded_at: None,
+        };
+
+        // Same format, nothing changed on Drive → nothing to do.
+        assert_eq!(
+            verdict_for_export(
+                &doc,
+                Some(&previous),
+                Some("application/vnd.oasis.opendocument.text")
+            ),
+            Verdict::Unchanged
+        );
+
+        // The export format changed (Microsoft Office → OpenDocument): the
+        // local copy is still in the old format and must be written again.
+        previous.exported_mime =
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document".into());
+        assert_eq!(
+            verdict_for_export(
+                &doc,
+                Some(&previous),
+                Some("application/vnd.oasis.opendocument.text")
+            ),
+            Verdict::Download
+        );
+
+        // A state written by an older release carries no mime at all — it also
+        // has to be exported again.
+        previous.exported_mime = None;
+        assert_eq!(
+            verdict_for_export(
+                &doc,
+                Some(&previous),
+                Some("application/vnd.oasis.opendocument.text")
+            ),
+            Verdict::Download
+        );
     }
 
     #[test]

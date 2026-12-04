@@ -83,10 +83,15 @@ impl MockItem {
     }
 
     pub fn google_doc(id: &str, name: &str, parent: &str) -> Self {
+        Self::google_native(id, name, parent, "application/vnd.google-apps.document")
+    }
+
+    /// A Google-native document of an arbitrary type (Docs, Sheets, Slides, …).
+    pub fn google_native(id: &str, name: &str, parent: &str, mime_type: &str) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
-            mime_type: "application/vnd.google-apps.document".into(),
+            mime_type: mime_type.into(),
             parents: vec![parent.into()],
             content: b"fake exported document".to_vec(),
             md5: None,

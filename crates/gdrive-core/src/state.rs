@@ -46,6 +46,12 @@ pub struct StateEntry {
     pub local_md5: String,
     /// True when the local copy was produced by `files.export` rather than `alt=media`.
     pub exported: bool,
+    /// The mime type the copy was exported to, when it is a Workspace export.
+    /// When the configured export format changes (the 1.0.6 move from
+    /// Microsoft Office to OpenDocument), this is what makes the difference
+    /// between "nothing to do" and "this document must be exported again".
+    #[serde(default)]
+    pub exported_mime: Option<String>,
     pub downloaded_at: Option<DateTime<Utc>>,
 }
 
@@ -155,6 +161,7 @@ mod tests {
             local_sha256: "a".repeat(64),
             local_md5: "b".repeat(32),
             exported: false,
+            exported_mime: None,
             downloaded_at: None,
         }
     }
