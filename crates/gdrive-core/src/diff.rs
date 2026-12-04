@@ -125,12 +125,9 @@ impl Default for DiffOptions {
             exclude_globs: DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect(),
             max_file_size_mb: 0,
             workspace_export: WorkspaceExport::Binary,
-            export_docs_mime:
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
-            export_sheets_mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                .into(),
-            export_slides_mime:
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
+            export_docs_mime: "application/vnd.oasis.opendocument.text".into(),
+            export_sheets_mime: "application/vnd.oasis.opendocument.spreadsheet".into(),
+            export_slides_mime: "application/vnd.oasis.opendocument.presentation".into(),
             export_drawings_mime: "image/png".into(),
         }
     }
@@ -424,7 +421,12 @@ pub fn build_plan(
             None
         };
 
-        let rel_path = unique_rel_path(&entry.rel_path, &entry.drive_file_id, &mut taken);
+        let rel_path = if export_mime.is_some() {
+            with_export_extension(&entry.rel_path, export_mime.as_deref().unwrap_or_default())
+        } else {
+            entry.rel_path.clone()
+        };
+        let rel_path = unique_rel_path(&rel_path, &entry.drive_file_id, &mut taken);
         let previous = state.get(&entry.drive_file_id);
 
         match verdict_for(entry, previous) {
@@ -600,6 +602,74 @@ pub fn export_mime_for(mime_type: &str, options: &DiffOptions) -> Option<String>
         // Forms, Sites, Apps Script, Maps, … have no exportable binary form.
         _ => return None,
     })
+}
+
+/// The canonical file extension for an export target mime type.
+///
+/// A Workspace document has no Drive-side file name, so its local copy carries
+/// the export format's extension: an OpenDocument Text export of "Budget" is
+/// written as `Budget.odt`. An unknown mime type yields no extension, which
+/// keeps the name exactly as it was.
+pub fn extension_for_export_mime(mime_type: &str) -> Option<&'static str> {
+    Some(match mime_type {
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        "application/vnd.oasis.opendocument.graphics" => "odg",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/pdf" => "pdf",
+        "application/epub+zip" => "epub",
+        "application/rtf" => "rtf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/tab-separated-values" => "tsv",
+        "text/html" => "html",
+        "text/markdown" => "md",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/svg+xml" => "svg",
+        "application/zip" => "zip",
+        _ => return None,
+    })
+}
+
+/// Ensure a relative path carries the extension of `export_mime`.
+///
+/// A Workspace document has no file name of its own on Drive, so its local
+/// copy is named after the export format: an OpenDocument Text export of
+/// "Budget" is written as `Budget.odt`.
+///
+/// * A name without an extension gets the canonical one (`Budget` → `Budget.odt`).
+/// * A name that already carries a *known export* extension has it replaced, so
+///   a document named `Report.docx` becomes `Report.odt` when the format
+///   changes (`Report.docx` → `Report.odt`).
+/// * A name with any other extension is left alone — the user named that file
+///   deliberately (`Notes.v2` stays `Notes.v2`).
+pub fn with_export_extension(rel_path: &str, export_mime: &str) -> String {
+    let Some(want) = extension_for_export_mime(export_mime) else {
+        return rel_path.to_string();
+    };
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            let lower = ext.to_ascii_lowercase();
+            let is_known = [
+                "odt", "ods", "odp", "odg", "docx", "xlsx", "pptx", "pdf", "epub", "rtf", "txt",
+                "csv", "tsv", "html", "md", "png", "jpg", "jpeg", "svg", "zip",
+            ]
+            .contains(&lower.as_str());
+            if !is_known {
+                // The user named this file deliberately; keep their extension.
+                return rel_path.to_string();
+            }
+            stem
+        }
+        _ => file_name,
+    };
+    let prefix = &rel_path[..rel_path.len() - file_name.len()];
+    format!("{prefix}{stem}.{want}")
 }
 
 /// Build the state entry for a successfully downloaded file.
@@ -862,8 +932,10 @@ mod tests {
         assert_eq!(plan.downloads.len(), 1);
         assert_eq!(
             plan.downloads[0].export_mime.as_deref(),
-            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            Some("application/vnd.oasis.opendocument.text")
         );
+        // The local copy carries the OpenDocument extension.
+        assert_eq!(plan.downloads[0].rel_path, "Doc.odt");
 
         options.workspace_export = WorkspaceExport::Skip;
         let plan = build_plan(&[doc], &state, &options, dir.path());
@@ -872,6 +944,93 @@ mod tests {
             .skipped
             .iter()
             .any(|(_, r)| matches!(r, SkipReason::WorkspaceNotExported)));
+    }
+
+    #[test]
+    fn workspace_documents_are_exported_as_opendocument() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::default();
+        let options = DiffOptions::default();
+
+        for (google_mime, expected_mime, expected_ext) in [
+            (
+                "application/vnd.google-apps.document",
+                "application/vnd.oasis.opendocument.text",
+                "odt",
+            ),
+            (
+                "application/vnd.google-apps.spreadsheet",
+                "application/vnd.oasis.opendocument.spreadsheet",
+                "ods",
+            ),
+            (
+                "application/vnd.google-apps.presentation",
+                "application/vnd.oasis.opendocument.presentation",
+                "odp",
+            ),
+        ] {
+            let mut doc = entry("id-doc", "Doc", 0, None);
+            doc.mime_type = google_mime.into();
+            doc.is_workspace_doc = true;
+
+            let plan = build_plan(&[doc], &state, &options, dir.path());
+            assert_eq!(plan.downloads.len(), 1);
+            assert_eq!(
+                plan.downloads[0].export_mime.as_deref(),
+                Some(expected_mime),
+                "wrong export mime for {google_mime}"
+            );
+            assert_eq!(plan.downloads[0].rel_path, format!("Doc.{expected_ext}"));
+        }
+    }
+
+    #[test]
+    fn export_extension_replaces_a_known_office_extension() {
+        // A document named `Report.docx` becomes `Report.odt` once the export
+        // format is OpenDocument — the old Microsoft Office extension must not
+        // survive, or the file would claim a format it does not have.
+        assert_eq!(
+            with_export_extension("Report.docx", "application/vnd.oasis.opendocument.text"),
+            "Report.odt"
+        );
+        assert_eq!(
+            with_export_extension(
+                "Docs/Budget.xlsx",
+                "application/vnd.oasis.opendocument.spreadsheet"
+            ),
+            "Docs/Budget.ods"
+        );
+        // A name without an extension gets the canonical one.
+        assert_eq!(
+            with_export_extension("Budget", "application/vnd.oasis.opendocument.spreadsheet"),
+            "Budget.ods"
+        );
+        // A deliberate extension is left alone.
+        assert_eq!(
+            with_export_extension("Notes.v2", "application/vnd.oasis.opendocument.text"),
+            "Notes.v2"
+        );
+        // An unknown mime type keeps the name as it is.
+        assert_eq!(
+            with_export_extension("Budget", "application/x-not-a-known-type"),
+            "Budget"
+        );
+    }
+
+    #[test]
+    fn plain_files_keep_their_drive_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pdf = entry("id-pdf", "Report.pdf", 10, None);
+        pdf.mime_type = "application/pdf".into();
+        let plan = build_plan(
+            &[pdf],
+            &StateStore::default(),
+            &DiffOptions::default(),
+            dir.path(),
+        );
+        assert_eq!(plan.downloads.len(), 1);
+        assert_eq!(plan.downloads[0].rel_path, "Report.pdf");
+        assert!(plan.downloads[0].export_mime.is_none());
     }
 
     #[test]

@@ -26,8 +26,8 @@ tree is the authoritative description of the implementation.
   state file; only files that are **new on Drive or changed on Drive** are downloaded.
   Resumable downloads (HTTP `Range`, `.part` files) with exponential backoff.
 - **Google Workspace documents** — Docs / Sheets / Slides / Drawings are exported with
-  `files.export` into a configurable, documented set of local formats (default `.docx`,
-  `.xlsx`, `.pptx`, `.png`), or skipped entirely.
+  `files.export` into a configurable, documented set of local formats (default `.odt`,
+  `.ods`, `.odp`, `.png` — the OpenDocument formats), or skipped entirely.
 - **Live progress** — the main window shows the file being downloaded, bytes transferred,
   throughput, ETA and overall counters, emitted from Rust over Tauri events.
 - **Self-update** — a **Check for updates** button in **Settings**; the latest version is

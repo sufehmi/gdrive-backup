@@ -124,11 +124,11 @@ async fn workspace_documents_are_exported() {
     assert!(doc.is_google_native());
 
     let dir = tempfile::tempdir().expect("tmpdir");
-    let part = dir.path().join("Doc.docx.part");
+    let part = dir.path().join("Doc.odt.part");
     let outcome = client
         .export_file(
             &doc,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.oasis.opendocument.text",
             &part,
             |_| {},
         )

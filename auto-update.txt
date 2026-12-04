@@ -6,6 +6,6 @@
 # Contoh isi minimal:
 #   1.0.0
 #
-version=1.0.5
+version=1.0.6
 released_at=2026-12-03
 notes=Perbaikan: versi terpasang akurat, sign-in Google memberi pesan jelas saat client secret belum diisi

@@ -78,7 +78,10 @@ impl Default for GoogleConfig {
 pub enum WorkspaceExport {
     /// Skip Workspace documents entirely (they are recorded in the run history).
     Skip,
-    /// Export them to a binary format (`.docx` / `.xlsx` / `.pptx` / `.png`).
+    /// Export them to an open standard format (`.odt` / `.ods` / `.odp` / `.png`).
+    ///
+    /// OpenDocument is the default: Google Workspace documents are exported as
+    /// ISO-standard open formats, not Microsoft Office formats.
     #[default]
     Binary,
 }
@@ -167,12 +170,9 @@ impl Default for BackupConfig {
             exclude_globs: DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect(),
             max_file_size_mb: 0,
             workspace_export: WorkspaceExport::Binary,
-            export_docs_mime:
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
-            export_sheets_mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                .into(),
-            export_slides_mime:
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
+            export_docs_mime: "application/vnd.oasis.opendocument.text".into(),
+            export_sheets_mime: "application/vnd.oasis.opendocument.spreadsheet".into(),
+            export_slides_mime: "application/vnd.oasis.opendocument.presentation".into(),
             export_drawings_mime: "image/png".into(),
             download_concurrency: 2,
             min_download_interval_ms: 0,
@@ -263,7 +263,8 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let cfg: Config = toml::from_str(&text)?;
+                let mut cfg: Config = toml::from_str(&text)?;
+                cfg.migrate_legacy_export_mimes();
                 cfg.validate()?;
                 Ok(cfg)
             }
@@ -272,6 +273,43 @@ impl Config {
                 path: path.to_path_buf(),
                 source,
             }),
+        }
+    }
+
+    /// Migrate configurations written by versions that exported Google Workspace
+    /// documents as Microsoft Office formats.
+    ///
+    /// Older releases shipped `export_docs_mime` / `export_sheets_mime` /
+    /// `export_slides_mime` defaults pointing at `.docx` / `.xlsx` / `.pptx`.
+    /// OpenDocument is the standard default now, so a stored value that is
+    /// byte-for-byte one of those old defaults is moved to the matching
+    /// OpenDocument type. A value that differs from the old default is a
+    /// deliberate user choice (e.g. `application/pdf`) and is left untouched.
+    fn migrate_legacy_export_mimes(&mut self) {
+        const LEGACY: [(&str, &str); 3] = [
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.oasis.opendocument.text",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "application/vnd.oasis.opendocument.presentation",
+            ),
+        ];
+        for (old, new) in LEGACY {
+            if self.backup.export_docs_mime == old {
+                self.backup.export_docs_mime = new.into();
+            }
+            if self.backup.export_sheets_mime == old {
+                self.backup.export_sheets_mime = new.into();
+            }
+            if self.backup.export_slides_mime == old {
+                self.backup.export_slides_mime = new.into();
+            }
         }
     }
 
@@ -431,6 +469,68 @@ mod tests {
         let mut cfg = valid_config();
         cfg.backup.destination_dir = PathBuf::new();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn workspace_export_defaults_to_opendocument() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.backup.export_docs_mime,
+            "application/vnd.oasis.opendocument.text"
+        );
+        assert_eq!(
+            cfg.backup.export_sheets_mime,
+            "application/vnd.oasis.opendocument.spreadsheet"
+        );
+        assert_eq!(
+            cfg.backup.export_slides_mime,
+            "application/vnd.oasis.opendocument.presentation"
+        );
+        assert_eq!(cfg.backup.export_drawings_mime, "image/png");
+    }
+
+    #[test]
+    fn a_legacy_microsoft_office_config_is_migrated_to_opendocument() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let legacy = r#"
+[google]
+client_id = "abc.apps.googleusercontent.com"
+
+[backup]
+export_docs_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+export_sheets_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+export_slides_mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.backup.export_docs_mime,
+            "application/vnd.oasis.opendocument.text"
+        );
+        assert_eq!(
+            loaded.backup.export_sheets_mime,
+            "application/vnd.oasis.opendocument.spreadsheet"
+        );
+        assert_eq!(
+            loaded.backup.export_slides_mime,
+            "application/vnd.oasis.opendocument.presentation"
+        );
+    }
+
+    #[test]
+    fn a_deliberate_export_format_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let custom = r#"
+[backup]
+export_docs_mime = "application/pdf"
+"#;
+        std::fs::write(&path, custom).unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.backup.export_docs_mime, "application/pdf");
     }
 
     #[test]

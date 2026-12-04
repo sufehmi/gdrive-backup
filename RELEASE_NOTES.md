@@ -73,6 +73,26 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
+## 1.0.6
+
+### Changed
+
+- **Google Workspace documents are now exported as OpenDocument files instead
+  of Microsoft Office files.** Google Docs, Sheets and Slides are exported with
+  `files.export` into `.odt` (OpenDocument Text), `.ods` (OpenDocument
+  Spreadsheet) and `.odp` (OpenDocument Presentation); Google Drawings are
+  exported as `.png`. These formats are open, documented and supported by
+  LibreOffice, Collabora, OnlyOffice, WPS and recent Microsoft Office.
+  The old `.docx` / `.xlsx` / `.pptx` export is no longer produced.
+- An exported document is now written under a file name that matches its
+  format — `Budget` becomes `Budget.odt`. A document that already carried a
+  known Office extension is renamed accordingly (`Report.docx` becomes
+  `Report.odt`); a file whose extension you chose deliberately is left alone.
+- Existing installations are migrated automatically: a configuration file that
+  still names the Microsoft Office export formats is rewritten to the
+  OpenDocument ones the next time the settings are loaded. A format you chose
+  yourself (for example PDF) is never overwritten.
+
 ## 1.0.5
 
 ### Fixed
@@ -180,7 +200,7 @@ First release of the desktop application.
 - Resumable downloads (HTTP `Range` + `.part` files) with atomic rename and MD5
   verification against the Drive checksum.
 - Google Workspace documents (Docs / Sheets / Slides / Drawings) are exported to
-  `.docx` / `.xlsx` / `.pptx` / `.png`, or skipped.
+  `.odt` / `.ods` / `.odp` / `.png` — the OpenDocument formats — or skipped.
 - Manual / hourly / daily / weekly scheduling; settings are stored on disk and re-read on
   every execution, including head-less runs.
 - Live progress in the main window: current file, bytes transferred, throughput and ETA,
