@@ -92,6 +92,13 @@ distribution before starting the application.
   still names the Microsoft Office export formats is rewritten to the
   OpenDocument ones the next time the settings are loaded. A format you chose
   yourself (for example PDF) is never overwritten.
+- Documents that were exported to a Microsoft Office format before are exported
+  again in the OpenDocument format, even when nothing changed on Drive — the
+  old local copy is still in the old format.
+- A Google Workspace document is no longer exported again on every run. Drive
+  reports no size and no checksum for those files, so only the modification
+  time is compared now; before, every document was downloaded again each time
+  the backup ran.
 
 ## 1.0.5
 
