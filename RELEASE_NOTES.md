@@ -73,6 +73,36 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
+## Unreleased
+
+### Changed
+
+- **A document Drive refuses in the configured format is now written in a
+  fallback format instead of failing.** Drive refuses two kinds of exports: a
+  document whose export is bigger than its 10 MB limit, and a document it
+  cannot convert into the requested format at all. A document that is merely
+  too big keeps its configured format — the export links of the document serve
+  the very same conversion without that limit. A document that cannot be
+  converted is written as PDF, or as plain text when even that fails.
+- **The local file name follows the format the copy really has.** A document
+  written as `Budget.pdf` because the configured format was refused is no
+  longer left behind as `Budget.odt`; the copy is named after the format it
+  has, and a copy of a previous run with the wrong extension is removed.
+- **The refusal is not paid a second time.** The format that worked last time
+  is asked for directly on the next run, so a document whose export is refused
+  is not refused again on every run.
+- The configured format and the format the copy really has are now told apart
+  in the state file. A change of the configured format still exports the
+  document again in the new format.
+
+### Fixed
+
+- **An upgrade does not download every document again.** The state of an
+  older release does not know which format was configured — it only knows the
+  format the copy was written in. Such a document was exported again once, no
+  matter that nothing had changed on Drive. That happened after every upgrade
+  and is fixed now.
+
 ## 1.0.6
 
 ### Changed

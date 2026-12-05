@@ -134,7 +134,13 @@ async fn workspace_documents_are_exported() {
         )
         .await
         .expect("export");
-    assert_eq!(outcome.bytes, b"fake exported document".len() as u64);
+    assert_eq!(
+        outcome.download.bytes,
+        b"fake exported document".len() as u64
+    );
+    // The export succeeded in the requested format, so that is the format the
+    // copy was really written in.
+    assert_eq!(outcome.mime, "application/vnd.oasis.opendocument.text");
     assert_eq!(std::fs::read(&part).unwrap(), b"fake exported document");
 }
 

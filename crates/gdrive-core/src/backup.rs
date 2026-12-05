@@ -373,11 +373,11 @@ async fn download_one(
     let exported = target.export_mime.is_some();
     // The destination was already resolved by the diff: it may be a conflict name
     // (`<name>.from-drive`) when the normal path holds a file of the user.
-    let final_path = diff::local_path(destination_dir, &target.write_rel_path);
+    let planned_path = diff::local_path(destination_dir, &target.write_rel_path);
 
     // Downloads are written to a `.part` file and renamed only after verification.
     let part_path = {
-        let mut p = final_path.clone().into_os_string();
+        let mut p = planned_path.clone().into_os_string();
         p.push(".part");
         PathBuf::from(p)
     };
@@ -409,46 +409,96 @@ async fn download_one(
         st.per_file.insert(rel.clone(), confirmed);
     };
 
-    let outcome = match &target.export_mime {
+    // An export also says which format the copy was really written in: Drive
+    // refuses some documents in the configured format and writes them in a
+    // fallback format instead.
+    let (download, actual_mime) = match &target.export_mime {
         Some(mime) => {
-            drive
+            let outcome = drive
                 .export_file(&drive_file, mime, &part_path, callback)
                 .await
+                .map_err(|e| describe_drive_error(&e, &target.rel_path))?;
+            (outcome.download, Some(outcome.mime))
         }
-        None => drive.download_file(&drive_file, &part_path, callback).await,
+        None => (
+            drive
+                .download_file(&drive_file, &part_path, callback)
+                .await
+                .map_err(|e| describe_drive_error(&e, &target.rel_path))?,
+            None,
+        ),
     };
 
-    match outcome {
-        Ok(outcome) => {
-            // Verification (MD5) already happened inside the client. Now make the
-            // file visible under its final name.
-            if let Some(parent) = final_path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| format!("{}: cannot create folder: {e}", target.rel_path))?;
-            }
-            tokio::fs::rename(&part_path, &final_path)
-                .await
-                .map_err(|e| format!("{}: cannot finalise the download: {e}", target.rel_path))?;
-
+    // The name of the copy must follow the format it was really written in.
+    let mut updated = target.clone();
+    let mut final_rel_path = target.write_rel_path.clone();
+    if let Some(actual) = &actual_mime {
+        updated.export_actual_mime = Some(actual.clone());
+        if target.export_path_mime.as_deref() != Some(actual.as_str()) {
+            if let Some(corrected) =
+                diff::correct_export_extension(&target.rel_path, &target.drive_file_id, actual)
             {
-                let mut st = progress_state.lock().expect("progress mutex");
-                st.files_done += 1;
-                st.per_file.remove(&target.rel_path);
+                let write_path = diff::conflict_free_path(
+                    destination_dir,
+                    &corrected,
+                    target.previous_local_sha256.as_deref(),
+                );
+                if write_path != target.write_rel_path {
+                    final_rel_path = write_path.clone();
+                    updated.write_rel_path = write_path;
+                    updated.rel_path = corrected;
+                }
             }
-            let _ = config;
-            Ok((
-                target.clone(),
-                ItemOutcome {
-                    bytes: outcome.bytes,
-                    local_md5: outcome.local_md5,
-                    local_sha256: outcome.local_sha256,
-                    exported,
-                },
-            ))
         }
-        Err(e) => Err(describe_drive_error(&e, &target.rel_path)),
     }
+
+    let final_path = diff::local_path(destination_dir, &final_rel_path);
+
+    // Verification (MD5) already happened inside the client. Now make the
+    // file visible under its final name.
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("{}: cannot create folder: {e}", target.rel_path))?;
+    }
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| format!("{}: cannot finalise the download: {e}", target.rel_path))?;
+
+    // The copy that was written under the planned name is ours and is
+    // superseded by the new one — it is removed, so no stale duplicate with a
+    // wrong extension is left behind.
+    if final_rel_path != target.write_rel_path {
+        let stale = diff::local_path(destination_dir, &target.write_rel_path);
+        if stale.exists() {
+            let ours = match (
+                target.previous_local_sha256.as_deref(),
+                diff::hash_file(&stale),
+            ) {
+                (Some(expected), Ok((sha256, _))) => sha256 == expected,
+                _ => false,
+            };
+            if ours {
+                let _ = tokio::fs::remove_file(&stale).await;
+            }
+        }
+    }
+
+    {
+        let mut st = progress_state.lock().expect("progress mutex");
+        st.files_done += 1;
+        st.per_file.remove(&target.rel_path);
+    }
+    let _ = config;
+    Ok((
+        updated,
+        ItemOutcome {
+            bytes: download.bytes,
+            local_md5: download.local_md5,
+            local_sha256: download.local_sha256,
+            exported,
+        },
+    ))
 }
 
 /// Enumerate the configured source on Drive and turn it into relative paths.

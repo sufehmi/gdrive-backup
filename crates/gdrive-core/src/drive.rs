@@ -14,6 +14,7 @@
 //! * Downloads are written to a `.part` file and renamed only after the MD5 matches,
 //!   so a half-downloaded file is never mistaken for a finished backup.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use md5::Digest as _;
@@ -33,6 +34,30 @@ const ITEM_FIELDS: &str =
     "id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed,shortcutDetails,sharedWithMeTime";
 /// Buffer used while streaming a download to disk.
 const COPY_BUFFER: usize = 256 * 1024;
+/// The export format used when Drive refuses the configured one.
+///
+/// PDF is produced by every Workspace application and keeps the layout of the
+/// document, so it is the closest usable stand-in for a refused format.
+const FALLBACK_EXPORT_MIME: &str = "application/pdf";
+/// The export format of last resort.
+///
+/// Plain text keeps the *content* of a document when even the PDF conversion
+/// fails. It loses the layout, but it is better than losing the document.
+const LAST_RESORT_EXPORT_MIME: &str = "text/plain";
+
+/// Why Drive refused an export — and whether another format can still help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportRefusal {
+    /// The document is bigger than the 10 MB limit of `files.export`.
+    ///
+    /// The format itself is fine: the *export links* of the document serve
+    /// the very same conversion without that limit.
+    TooLarge,
+    /// Drive cannot convert the document into the requested format at all.
+    ///
+    /// No link will produce that format either — another one has to be used.
+    NotConvertible,
+}
 
 #[derive(Debug, Error)]
 pub enum DriveError {
@@ -146,6 +171,18 @@ pub struct DownloadOutcome {
     pub local_md5: String,
     /// SHA-256 of the bytes written to disk (lowercase hex).
     pub local_sha256: String,
+}
+
+/// Result of a completed export.
+///
+/// The mime type is the format the document was really written in, which is not
+/// necessarily the requested one: Drive refuses some documents in the
+/// configured format and they are exported in a fallback format instead.
+#[derive(Debug, Clone)]
+pub struct ExportOutcome {
+    pub download: DownloadOutcome,
+    /// The mime type the local copy was actually written in.
+    pub mime: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -323,13 +360,23 @@ impl DriveClient {
     }
 
     /// Export a Google Workspace document into `part_path`.
+    ///
+    /// `files.export` refuses two kinds of documents: those whose export is
+    /// bigger than Drive's 10 MB limit, and those Drive cannot convert into
+    /// the requested format at all. Both are handled by falling back to the
+    /// document's *export links*, which point at the very same export service
+    /// but are not subject to the size limit. When the requested format is
+    /// unusable altogether, PDF is used as the last resort.
+    ///
+    /// The mime type that was actually written is returned, so the caller can
+    /// name the local copy after the format it really has.
     pub async fn export_file<F>(
         &self,
         file: &DriveFile,
         mime_type: &str,
         part_path: &Path,
         progress: F,
-    ) -> Result<DownloadOutcome, DriveError>
+    ) -> Result<ExportOutcome, DriveError>
     where
         F: Fn(u64) + Send + Sync,
     {
@@ -339,8 +386,153 @@ impl DriveClient {
             file.id,
             crate::auth::urlencode(mime_type)
         );
-        self.download_from_url(&url, file, part_path, progress)
+        // The refusal of the requested format and the failure of the fallback
+        // are two different things: the first one explains *why* the format was
+        // not usable, the second one that even the fallback did not work.
+        let (refusal, refusal_error) = match self
+            .download_from_url(&url, file, part_path, &progress)
             .await
+        {
+            Ok(download) => {
+                return Ok(ExportOutcome {
+                    download,
+                    mime: mime_type.to_string(),
+                });
+            }
+            // Only a refusal of the *export* itself is worth another format;
+            // a missing permission or an expired token must not be retried.
+            Err(e) => match classify_export_refusal(&e) {
+                Some(refusal) => {
+                    log::info!("drive refused the {mime_type} export of {}: {e}", file.id);
+                    (refusal, e)
+                }
+                None => return Err(e),
+            },
+        };
+
+        let mut last_error: Option<DriveError> = None;
+
+        // `files.export` refused this document. Its *export links* point at the
+        // very same export service, but they are not subject to the 10 MB
+        // limit — and they serve a format `files.export` cannot produce.
+        let links = match self.export_links(&file.id).await {
+            Ok(links) => links,
+            Err(e) => {
+                last_error = Some(e);
+                HashMap::new()
+            }
+        };
+
+        // The formats to try, in order:
+        //
+        // * a document that is merely *too big* keeps its configured format —
+        //   the export link serves it without the size limit,
+        // * a document that cannot be converted at all is skipped in the
+        //   configured format: no link will produce it either.
+        let mut candidates: Vec<&str> = Vec::new();
+        if refusal == ExportRefusal::TooLarge {
+            candidates.push(mime_type);
+        }
+        for candidate in [FALLBACK_EXPORT_MIME, LAST_RESORT_EXPORT_MIME] {
+            if candidate != mime_type {
+                candidates.push(candidate);
+            }
+        }
+
+        for candidate in candidates {
+            // A partial file of another format must not be continued, and the
+            // export link ignores a range request anyway.
+            let _ = tokio::fs::remove_file(part_path).await;
+
+            // (a) The export link: the same export service, without the
+            //     10 MB limit of `files.export`.
+            if let Some(link) = links.get(candidate) {
+                match self
+                    .download_from_url(link, file, part_path, &progress)
+                    .await
+                {
+                    Ok(download) => {
+                        return Ok(ExportOutcome {
+                            download,
+                            mime: candidate.to_string(),
+                        });
+                    }
+                    Err(e) => last_error = Some(e),
+                }
+            }
+
+            // (b) `files.export` with another format — useful when the
+            //     document has no export link at all and is small enough for
+            //     the size limit.
+            if candidate == mime_type {
+                continue;
+            }
+            let url = format!(
+                "{}/{}/export?mimeType={}&supportsAllDrives=true",
+                self.api_base,
+                file.id,
+                crate::auth::urlencode(candidate)
+            );
+            match self
+                .download_from_url(&url, file, part_path, &progress)
+                .await
+            {
+                Ok(download) => {
+                    return Ok(ExportOutcome {
+                        download,
+                        mime: candidate.to_string(),
+                    });
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+
+        Err(match last_error {
+            // The refusal of the configured format is the reason the fallback
+            // was tried at all — it belongs in the message.
+            Some(DriveError::Forbidden { body }) => DriveError::Forbidden {
+                body: format!(
+                    "{body} — the {mime_type} export was refused ({refusal:?}): {refusal_error}"
+                ),
+            },
+            Some(e) => e,
+            None => DriveError::Unexpected(format!(
+                "the {mime_type} export of {} was refused ({refusal:?}): {refusal_error}",
+                file.id
+            )),
+        })
+    }
+
+    /// The export links of a Workspace document, keyed by mime type.
+    ///
+    /// Unlike `files.export`, these links are not subject to the 10 MB export
+    /// limit — they point at the export service itself.
+    async fn export_links(&self, file_id: &str) -> Result<HashMap<String, String>, DriveError> {
+        let url = format!(
+            "{}/{}?fields=exportLinks&supportsAllDrives=true",
+            self.api_base, file_id
+        );
+        let resp = self
+            .authorized(self.http.get(&url))
+            .send()
+            .await
+            .map_err(DriveError::Network)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(DriveError::Network)?;
+        if !status.is_success() {
+            return Err(map_api_error(status.as_u16(), body));
+        }
+        let json: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| DriveError::Unexpected(format!("files.get exportLinks response: {e}")))?;
+        let mut links = HashMap::new();
+        if let Some(map) = json.get("exportLinks").and_then(|v| v.as_object()) {
+            for (mime, link) in map {
+                if let Some(url) = link.as_str() {
+                    links.insert(mime.clone(), url.to_string());
+                }
+            }
+        }
+        Ok(links)
     }
 
     /// Shared download implementation for `alt=media` and `export`.
@@ -464,16 +656,26 @@ impl DriveClient {
     where
         F: Fn(u64) + Send + Sync,
     {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut md5 = md5::Md5::new();
         let mut sha = sha2::Sha256::new();
 
         let mut file = if append {
-            // Re-hash the already downloaded prefix so the final digest is complete.
-            let existing = tokio::fs::read(part_path).await?;
-            md5.update(&existing);
-            sha.update(&existing);
+            // Re-hash the already downloaded prefix so the final digest is
+            // complete. The prefix is read in bounded chunks: a partial file
+            // of several gigabytes must never be loaded into memory as a
+            // whole — that is what killed the run on a small host.
+            let mut existing = tokio::fs::File::open(part_path).await?;
+            let mut prefix = vec![0u8; COPY_BUFFER];
+            loop {
+                let read = existing.read(&mut prefix).await?;
+                if read == 0 {
+                    break;
+                }
+                md5.update(&prefix[..read]);
+                sha.update(&prefix[..read]);
+            }
             tokio::fs::OpenOptions::new()
                 .append(true)
                 .open(part_path)
@@ -531,6 +733,27 @@ fn map_api_error(status: u16, body: String) -> DriveError {
         403 => DriveError::Forbidden { body },
         404 => DriveError::NotFound { body },
         _ => DriveError::Api { status, body },
+    }
+}
+
+/// Classify why Drive refused an export.
+///
+/// Only two refusals are worth another format:
+///
+/// * `exportSizeLimitExceeded` — the document is bigger than the 10 MB limit
+///   of `files.export`. The *format* is fine, so the export links serve the
+///   very same conversion without that limit,
+/// * `badRequest` — Drive cannot convert the document into the requested
+///   format at all. Only a different format can help here.
+fn classify_export_refusal(err: &DriveError) -> Option<ExportRefusal> {
+    match err {
+        DriveError::Forbidden { body } if body.contains("exportSizeLimitExceeded") => {
+            Some(ExportRefusal::TooLarge)
+        }
+        // A 400 from `files.export` means the requested format is not
+        // producible for this document — never a transient problem.
+        DriveError::Api { status: 400, .. } => Some(ExportRefusal::NotConvertible),
+        _ => None,
     }
 }
 

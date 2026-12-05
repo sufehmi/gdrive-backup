@@ -29,6 +29,21 @@ pub struct MockItem {
     pub shared_with_me_time: Option<String>,
     /// Target id of a Drive shortcut.
     pub shortcut_target: Option<String>,
+    /// A refusal of the export of this item in one format.
+    pub export_refusal: Option<MockExportRefusal>,
+    /// The formats this item offers an export link for.
+    pub export_link_mimes: Vec<String>,
+}
+
+/// A refusal of `files.export`, the way Drive answers it.
+#[derive(Clone, Debug)]
+pub struct MockExportRefusal {
+    /// The mime type the refusal applies to.
+    pub mime: String,
+    /// The HTTP status Drive answers with.
+    pub status: u16,
+    /// The message of the refusal.
+    pub message: String,
 }
 
 impl MockItem {
@@ -43,6 +58,8 @@ impl MockItem {
             modified_time: "2026-01-01T00:00:00.000Z".into(),
             shared_with_me_time: None,
             shortcut_target: None,
+            export_refusal: None,
+            export_link_mimes: Vec::new(),
         }
     }
 
@@ -65,6 +82,8 @@ impl MockItem {
             modified_time: "2026-01-01T00:00:00.000Z".into(),
             shared_with_me_time: None,
             shortcut_target: Some(target.into()),
+            export_refusal: None,
+            export_link_mimes: Vec::new(),
         }
     }
 
@@ -79,6 +98,8 @@ impl MockItem {
             modified_time: "2026-01-01T00:00:00.000Z".into(),
             shared_with_me_time: None,
             shortcut_target: None,
+            export_refusal: None,
+            export_link_mimes: Vec::new(),
         }
     }
 
@@ -98,7 +119,28 @@ impl MockItem {
             modified_time: "2026-01-01T00:00:00.000Z".into(),
             shared_with_me_time: None,
             shortcut_target: None,
+            export_refusal: None,
+            export_link_mimes: Vec::new(),
         }
+    }
+
+    /// The mock refuses to export this item in the given format.
+    pub fn refusing_export(mut self, mime: &str, status: u16, message: &str) -> Self {
+        self.export_refusal = Some(MockExportRefusal {
+            mime: mime.into(),
+            status,
+            message: message.into(),
+        });
+        self
+    }
+
+    /// The mock offers an export link for the given format.
+    ///
+    /// The link is how Drive serves a format `files.export` refuses. It
+    /// redirects to a signed URL, just like the real one.
+    pub fn offering_export_link(mut self, mime: &str) -> Self {
+        self.export_link_mimes.push(mime.into());
+        self
     }
 }
 
@@ -132,7 +174,7 @@ impl MockDrive {
                 let Ok(stream) = stream else { continue };
                 let sink = sink.clone();
                 let items = items.clone();
-                thread::spawn(move || handle(stream, &sink, &items));
+                thread::spawn(move || handle(stream, &sink, &items, port));
             }
         });
 
@@ -163,6 +205,15 @@ impl MockDrive {
         }
     }
 
+    /// Change the modification time of an item (simulates a change on Drive
+    /// that keeps the content — a Workspace document has no checksum).
+    pub fn set_modified_time(&self, id: &str, modified_time: &str) {
+        let mut items = self.items.lock().unwrap();
+        if let Some(item) = items.iter_mut().find(|i| i.id == id) {
+            item.modified_time = modified_time.into();
+        }
+    }
+
     /// Remove an item (simulates a file deleted on Drive).
     pub fn remove_item(&self, id: &str) {
         self.items.lock().unwrap().retain(|i| i.id != id);
@@ -178,6 +229,7 @@ fn handle(
     mut stream: TcpStream,
     sink: &Arc<Mutex<Vec<Captured>>>,
     items: &Arc<Mutex<Vec<MockItem>>>,
+    port: u16,
 ) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
     let mut request_line = String::new();
@@ -238,6 +290,41 @@ fn handle(
     let items = items.lock().unwrap().clone();
     let decoded = gdrive_core::auth::urldecode(&query);
 
+    // --- export link → signed URL -------------------------------------------
+    // The link is what Drive serves a format `files.export` refuses with.
+    if let Some(rest) = path.strip_prefix("/drive/v3/export-link/") {
+        let id = rest.trim_end_matches('/').to_string();
+        let mime = query_param(&decoded, "mime").unwrap_or_default();
+        let target = format!(
+            "/drive/v3/export-content/{}?mime={}&token=signed",
+            id,
+            gdrive_core::auth::urlencode(&mime)
+        );
+        respond_redirect(&mut stream, 302, &target);
+        return;
+    }
+
+    // --- the signed URL behind an export link -------------------------------
+    if let Some(rest) = path.strip_prefix("/drive/v3/export-content/") {
+        let id = rest.trim_end_matches('/').to_string();
+        let mime = query_param(&decoded, "mime").unwrap_or_default();
+        match items.iter().find(|i| i.id == id) {
+            None => {
+                respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": {"code": 404, "message": "file not found"}}),
+                );
+            }
+            Some(_) => {
+                let body = format!("exported via link: {mime}");
+                respond_bytes(&mut stream, 200, "OK", body.as_bytes());
+            }
+        }
+        return;
+    }
+
     // --- files.list ---------------------------------------------------------
     if path == "/drive/v3/files" {
         let wanted_parent = if decoded.contains("in parents") {
@@ -285,6 +372,22 @@ fn handle(
             }
             Some(item) => {
                 if is_export {
+                    // Drive refuses some documents in some formats.
+                    if let Some(refusal) = &item.export_refusal {
+                        let asked = query_param(&decoded, "mimeType").unwrap_or_default();
+                        if asked == refusal.mime {
+                            respond_json(
+                                &mut stream,
+                                refusal.status,
+                                reason_phrase(refusal.status),
+                                &serde_json::json!({"error": {
+                                    "code": refusal.status,
+                                    "message": refusal.message,
+                                }}),
+                            );
+                            return;
+                        }
+                    }
                     if item.mime_type.starts_with("application/vnd.google-apps.") {
                         respond_bytes(&mut stream, 200, "OK", &item.content);
                     } else {
@@ -295,6 +398,26 @@ fn handle(
                             &serde_json::json!({"error": {"code": 403, "message": "cannot export this file"}}),
                         );
                     }
+                    return;
+                }
+                if decoded.contains("fields=exportLinks") {
+                    let mut links = serde_json::Map::new();
+                    for mime in &item.export_link_mimes {
+                        links.insert(
+                            mime.clone(),
+                            serde_json::Value::String(format!(
+                                "http://127.0.0.1:{port}/drive/v3/export-link/{}?mime={}",
+                                item.id,
+                                gdrive_core::auth::urlencode(mime)
+                            )),
+                        );
+                    }
+                    respond_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &serde_json::json!({"exportLinks": links}),
+                    );
                     return;
                 }
                 if decoded.contains("alt=media") {
@@ -352,6 +475,38 @@ fn handle(
         "Not Found",
         &serde_json::json!({"error": {"code": 404, "message": "unknown endpoint"}}),
     );
+}
+
+/// The value of a query parameter of a decoded query string.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// The reason phrase of a status the mock answers with.
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+/// A redirect to another URL of the mock — the shape of a signed link.
+fn respond_redirect(stream: &mut TcpStream, status: u16, location: &str) {
+    let head = format!(
+        "HTTP/1.1 {status} Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
 }
 
 fn item_json(item: &MockItem) -> serde_json::Value {

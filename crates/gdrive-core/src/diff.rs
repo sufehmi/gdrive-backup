@@ -67,8 +67,37 @@ pub struct DownloadTarget {
     pub modified_time: Option<String>,
     pub drive_md5: Option<String>,
     pub mime_type: String,
-    /// Target mime type when the item must be exported (`None` → plain download).
+    /// The mime type that is **asked for** when the item is exported
+    /// (`None` → plain download).
+    ///
+    /// It is normally the configured format. It is the format of the last run
+    /// when Drive refused the configured format then: asking for the fallback
+    /// again would pay the refusal a second time.
     pub export_mime: Option<String>,
+    /// The mime type that was **configured** for this kind of document.
+    ///
+    /// It is remembered in the state, so a change of the configuration is told
+    /// apart from a fallback Drive chose on its own.
+    pub export_requested_mime: Option<String>,
+    /// The mime type the local file name is derived from.
+    ///
+    /// Normally the same as `export_mime`, but a document Drive refuses in the
+    /// configured format is written in a fallback format — the name follows the
+    /// format that was really written, and this field remembers what the name
+    /// was built from.
+    pub export_path_mime: Option<String>,
+    /// The mime type the copy was really written in.
+    ///
+    /// It is only known after the download: Drive may refuse the requested
+    /// format and write the document in a fallback format instead. The state
+    /// records it, so the next run keeps the format — and the name — the copy
+    /// already has.
+    pub export_actual_mime: Option<String>,
+    /// SHA-256 of the copy of the previous run, when there was one.
+    ///
+    /// It tells the application apart from a file of the user that sits at the
+    /// same path.
+    pub previous_local_sha256: Option<String>,
     /// True when the copy is written next to an existing file instead of over it.
     pub local_conflict: bool,
 }
@@ -254,11 +283,27 @@ const RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Linux limits every path component to 255 bytes (`NAME_MAX`).
+///
+/// The limit counts **bytes**, not characters: a name of 200 accented
+/// characters is 400 bytes long and is rejected by the kernel with
+/// `File name too long (os error 36)`.
+const NAME_MAX: usize = 255;
+
+/// Room kept free in a path component for the suffixes that are added to it
+/// later on: the export extension, the drive-id suffix (` (abc12345)`), the
+/// conflict marker (`.from-drive.999`) and the `.part` suffix of a running
+/// download.
+const NAME_RESERVED: usize = 40;
+
 /// Make a Drive name safe as a local file name.
 ///
 /// Illegal characters are replaced by `_`, trailing dots and spaces are removed
 /// (Windows does not allow them), reserved device names get an underscore prefix and
 /// an empty name becomes `unnamed`.
+///
+/// A name that is too long for the filesystem is shortened (see
+/// [`truncate_component`]).
 pub fn sanitize_component(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -275,10 +320,55 @@ pub fn sanitize_component(name: &str) -> String {
         return "unnamed".into();
     }
     let stem = trimmed.split('.').next().unwrap_or(&trimmed);
-    if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
-        return format!("_{trimmed}");
+    let candidate = if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    };
+    truncate_component(candidate)
+}
+
+/// Shorten a path component to what the filesystem accepts.
+///
+/// The limit is counted in bytes, so the cut happens on a UTF-8 character
+/// boundary — never in the middle of a multi-byte character.
+///
+/// The shortened name keeps a short fingerprint of the original at its end.
+/// Two different names that share a long prefix therefore still produce two
+/// different files, and the name stays the same from run to run: the
+/// fingerprint is derived from the name itself, not from a counter.
+fn truncate_component(name: String) -> String {
+    let budget = NAME_MAX - NAME_RESERVED;
+    if name.len() <= budget {
+        return name;
     }
-    trimmed
+    let digest = sha2::Sha256::digest(name.as_bytes());
+    let suffix = format!("~{}", &hex(&digest)[..8]);
+
+    // The extension is kept: the file must still claim the format it has.
+    // Only the *stem* is shortened.
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (stem.to_string(), Some(ext.to_string()))
+        }
+        _ => (name.clone(), None),
+    };
+    let ext_len = ext.as_ref().map(|e| e.len() + 1).unwrap_or(0);
+    let room = budget - suffix.len() - ext_len;
+    let mut cut = room.min(stem.len());
+    while cut > 0 && !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut shortened = format!("{}{}", &stem[..cut], suffix);
+    if let Some(ext) = ext {
+        shortened.push('.');
+        shortened.push_str(&ext);
+    }
+    shortened
 }
 
 /// Sanitise a whole relative path, component by component.
@@ -340,12 +430,21 @@ pub fn verdict_for(entry: &RemoteEntry, previous: Option<&StateEntry>) -> Verdic
 ///
 /// A document that was exported to one format and is now configured for
 /// another has to be exported again, even when nothing changed on Drive:
-/// the local copy is still in the old format. The stored `exported_mime`
-/// tells the two apart.
+/// the local copy is still in the old format.
+///
+/// The comparison is between the **configured** formats — the one of this run
+/// and the one of the last run (`export_requested_mime`). A document Drive
+/// refused in the configured format was written in a fallback format; that
+/// fallback must not be paid for again on every single run.
+///
+/// A state of an older release does not know the configured format — it only
+/// knows the format the copy was written in. That release had no fallback at
+/// all, so the two are the same and the state stays usable: such a document
+/// is **not** exported again just because its state is older.
 pub fn verdict_for_export(
     entry: &RemoteEntry,
     previous: Option<&StateEntry>,
-    export_mime: Option<&str>,
+    requested_mime: Option<&str>,
 ) -> Verdict {
     let previous = match previous {
         Some(p) => p,
@@ -353,8 +452,21 @@ pub fn verdict_for_export(
     };
 
     // The export format changed → the local copy is in the wrong format.
-    if let Some(mime) = export_mime {
-        if previous.exported_mime.as_deref() != Some(mime) {
+    //
+    // The comparison is against the format that was **requested** last time,
+    // not against the format the copy really has: a document Drive refused in
+    // the configured format was written in a fallback format, and that
+    // fallback must not be paid for again on every run.
+    if let Some(mime) = requested_mime {
+        // The format that was **configured** in the last run. A state of an
+        // older release does not know it; it only knows the format the copy
+        // was written in — and that release had no fallback, so the written
+        // format stands in for the configured one.
+        let previous_requested = previous
+            .export_requested_mime
+            .as_deref()
+            .or(previous.exported_mime.as_deref());
+        if previous_requested != Some(mime) {
             return Verdict::Download;
         }
     }
@@ -427,7 +539,8 @@ pub fn build_plan(
             continue;
         }
 
-        let export_mime = if entry.is_workspace_doc {
+        // The format the user configured for this kind of document.
+        let export_requested_mime = if entry.is_workspace_doc {
             match options.workspace_export {
                 WorkspaceExport::Skip => {
                     plan.skipped.push((
@@ -449,15 +562,53 @@ pub fn build_plan(
             None
         };
 
-        let rel_path = if export_mime.is_some() {
-            with_export_extension(&entry.rel_path, export_mime.as_deref().unwrap_or_default())
+        let previous = state.get(&entry.drive_file_id);
+
+        // The three formats of a Workspace document, kept apart:
+        //
+        // * the **configured** format — what the user asked for,
+        // * the format that is **asked for** in this run,
+        // * the format the local **name** is based on.
+        //
+        // Drive refuses some documents in the configured format and exports
+        // them in a fallback format instead. Asking for that fallback again
+        // would pay the refusal a second time, so the format of the last run
+        // is asked for directly.
+        let previous_requested = previous.and_then(|p| {
+            p.export_requested_mime
+                .as_deref()
+                .or(p.exported_mime.as_deref())
+        });
+        let format_changed = match (&export_requested_mime, previous_requested) {
+            (Some(requested), Some(previous_requested)) => previous_requested != requested.as_str(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        let (export_mime, export_path_mime) = match (&export_requested_mime, previous) {
+            (Some(requested), Some(prev)) if !format_changed => {
+                // The configured format did not change: ask for the format the
+                // copy really has, and name it after that format. Asking for
+                // the configured format again would pay the refusal a second
+                // time — Drive refused it once already.
+                let actual = prev
+                    .exported_mime
+                    .clone()
+                    .unwrap_or_else(|| requested.clone());
+                (Some(actual.clone()), Some(actual))
+            }
+            (Some(requested), _) => (Some(requested.clone()), Some(requested.clone())),
+            (None, _) => (None, None),
+        };
+
+        let rel_path = if let Some(mime) = &export_path_mime {
+            with_export_extension(&entry.rel_path, mime)
         } else {
             entry.rel_path.clone()
         };
         let rel_path = unique_rel_path(&rel_path, &entry.drive_file_id, &mut taken);
-        let previous = state.get(&entry.drive_file_id);
 
-        match verdict_for_export(entry, previous, export_mime.as_deref()) {
+        match verdict_for_export(entry, previous, export_requested_mime.as_deref()) {
             Verdict::Unchanged => {
                 plan.unchanged.push(entry.drive_file_id.clone());
             }
@@ -493,6 +644,10 @@ pub fn build_plan(
                             drive_md5: entry.drive_md5.clone(),
                             mime_type: entry.mime_type.clone(),
                             export_mime,
+                            export_requested_mime,
+                            export_path_mime: export_path_mime.clone(),
+                            export_actual_mime: None,
+                            previous_local_sha256: previous.map(|p| p.local_sha256.clone()),
                             local_conflict,
                         });
                         plan.total_bytes += entry.size;
@@ -620,6 +775,40 @@ fn conflict_rel_path(destination_dir: &Path, desired: &str, drive_md5: Option<&s
     format!("{desired}.from-drive")
 }
 
+/// The path a copy is written to when its name changed after the download.
+///
+/// A file of the user that occupies the name is never overwritten: the copy
+/// goes next to it as `<name>.from-drive`. A file the application wrote
+/// itself may be replaced.
+pub fn conflict_free_path(
+    destination_dir: &Path,
+    desired: &str,
+    owned_sha256: Option<&str>,
+) -> String {
+    let path = destination_dir.join(desired);
+    if !path.exists() {
+        return desired.to_string();
+    }
+    if let Some(expected) = owned_sha256 {
+        if let Ok((sha256, _)) = hash_file(&path) {
+            if sha256 == expected {
+                return desired.to_string();
+            }
+        }
+    }
+    for index in 0..1000 {
+        let candidate = if index == 0 {
+            format!("{desired}.from-drive")
+        } else {
+            format!("{desired}.from-drive.{index}")
+        };
+        if !destination_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{desired}.from-drive")
+}
+
 /// Which export mime type to use for a Google-native document.
 pub fn export_mime_for(mime_type: &str, options: &DiffOptions) -> Option<String> {
     Some(match mime_type {
@@ -679,25 +868,81 @@ pub fn with_export_extension(rel_path: &str, export_mime: &str) -> String {
     let Some(want) = extension_for_export_mime(export_mime) else {
         return rel_path.to_string();
     };
+    match export_stem_path(rel_path) {
+        Some(stem) => format!("{stem}.{want}"),
+        // The user named this file deliberately; keep their extension.
+        None => rel_path.to_string(),
+    }
+}
+
+/// The path of an exported item **without** its export extension.
+///
+/// The extension is taken off here and added again at the very end, so that
+/// it can be replaced when the copy turns out to have another format than the
+/// one its name was built from.
+///
+/// `None` means the name carries an extension of its own: the user named the
+/// file that way and it must not be touched.
+pub fn export_stem_path(rel_path: &str) -> Option<String> {
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let stem = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => {
-            let lower = ext.to_ascii_lowercase();
-            let is_known = [
-                "odt", "ods", "odp", "odg", "docx", "xlsx", "pptx", "pdf", "epub", "rtf", "txt",
-                "csv", "tsv", "html", "md", "png", "jpg", "jpeg", "svg", "zip",
-            ]
-            .contains(&lower.as_str());
-            if !is_known {
-                // The user named this file deliberately; keep their extension.
-                return rel_path.to_string();
-            }
-            stem
-        }
-        _ => file_name,
-    };
     let prefix = &rel_path[..rel_path.len() - file_name.len()];
-    format!("{prefix}{stem}.{want}")
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) => {
+            if stem.is_empty() {
+                // A name that is nothing but an extension.
+                return Some(rel_path.to_string());
+            }
+            if is_known_export_extension(&ext.to_ascii_lowercase()) {
+                Some(format!("{prefix}{stem}"))
+            } else {
+                None
+            }
+        }
+        None => Some(rel_path.to_string()),
+    }
+}
+
+/// The name a copy gets when the format it was written in is another one
+/// than its name claims.
+///
+/// Drive refuses some documents in the configured format and writes them in a
+/// fallback format instead — the name has to follow the format the copy
+/// really has. The extension of the planned name is replaced by the one of
+/// that format; the uniqueness suffix (` (<id>)`) is kept.
+///
+/// `None` when the name carries no export extension: the user named the file
+/// that way and it must not be touched.
+pub fn correct_export_extension(
+    rel_path: &str,
+    drive_file_id: &str,
+    actual_mime: &str,
+) -> Option<String> {
+    let want = extension_for_export_mime(actual_mime)?;
+    let (dir, file_name) = match rel_path.rfind('/') {
+        Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
+        None => ("", rel_path),
+    };
+    // The uniqueness suffix sits behind the extension.
+    let short: String = drive_file_id.chars().take(8).collect();
+    let unique = format!(" ({short})");
+    let (head, tail) = match file_name.strip_suffix(&unique) {
+        Some(head) => (head, unique.as_str()),
+        None => (file_name, ""),
+    };
+    let (stem, ext) = head.rsplit_once('.')?;
+    if stem.is_empty() || !is_known_export_extension(&ext.to_ascii_lowercase()) {
+        return None;
+    }
+    Some(format!("{dir}{stem}.{want}{tail}"))
+}
+
+/// Is this the extension of a format the application can export to?
+fn is_known_export_extension(ext: &str) -> bool {
+    [
+        "odt", "ods", "odp", "odg", "docx", "xlsx", "pptx", "pdf", "epub", "rtf", "txt", "csv",
+        "tsv", "html", "md", "png", "jpg", "jpeg", "svg", "zip",
+    ]
+    .contains(&ext)
 }
 
 /// Build the state entry for a successfully downloaded file.
@@ -718,7 +963,15 @@ pub fn state_entry_for(
         local_sha256,
         local_md5,
         exported,
-        exported_mime: target.export_mime.clone(),
+        // The format the copy **really** has — not necessarily the one that
+        // was asked for.
+        exported_mime: target
+            .export_actual_mime
+            .clone()
+            .or_else(|| target.export_mime.clone()),
+        // The format that was asked for, so that a change of the configuration
+        // is told apart from a fallback Drive chose on its own.
+        export_requested_mime: target.export_requested_mime.clone(),
         downloaded_at: Some(chrono::Utc::now()),
     }
 }
@@ -741,6 +994,7 @@ pub fn state_entry_for_entry(
         local_md5,
         exported: false,
         exported_mime: None,
+        export_requested_mime: None,
         downloaded_at: Some(chrono::Utc::now()),
     }
 }
@@ -863,6 +1117,10 @@ mod tests {
                 drive_md5: e.drive_md5.clone(),
                 mime_type: "application/pdf".into(),
                 export_mime: None,
+                export_requested_mime: None,
+                export_path_mime: None,
+                export_actual_mime: None,
+                previous_local_sha256: None,
                 local_conflict: false,
             },
             "a".repeat(64),
@@ -1030,6 +1288,7 @@ mod tests {
             local_md5: "b".repeat(32),
             exported: true,
             exported_mime: Some("application/vnd.oasis.opendocument.text".into()),
+            export_requested_mime: Some("application/vnd.oasis.opendocument.text".into()),
             downloaded_at: None,
         };
 
@@ -1043,10 +1302,11 @@ mod tests {
             Verdict::Unchanged
         );
 
-        // The export format changed (Microsoft Office → OpenDocument): the
+        // The configured format changed (Microsoft Office → OpenDocument): the
         // local copy is still in the old format and must be written again.
         previous.exported_mime =
             Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document".into());
+        previous.export_requested_mime = previous.exported_mime.clone();
         assert_eq!(
             verdict_for_export(
                 &doc,
@@ -1057,8 +1317,10 @@ mod tests {
         );
 
         // A state written by an older release carries no mime at all — it also
-        // has to be exported again.
+        // has to be exported again, because the format of the local copy is
+        // unknown.
         previous.exported_mime = None;
+        previous.export_requested_mime = None;
         assert_eq!(
             verdict_for_export(
                 &doc,
@@ -1066,6 +1328,44 @@ mod tests {
                 Some("application/vnd.oasis.opendocument.text")
             ),
             Verdict::Download
+        );
+    }
+
+    /// A state of an older release knows the format the copy was written in,
+    /// but not the format that was configured — that release had no fallback,
+    /// so the two are the same. Such a document must not be exported again
+    /// just because its state is older: that would download every document of
+    /// the backup a second time after an upgrade.
+    #[test]
+    fn a_state_of_an_older_release_is_not_exported_again() {
+        let mut doc = entry("id-doc", "Budget", 0, None);
+        doc.mime_type = "application/vnd.google-apps.document".into();
+        doc.is_workspace_doc = true;
+
+        let previous = StateEntry {
+            drive_file_id: doc.drive_file_id.clone(),
+            rel_path: "Budget.odt".into(),
+            size: 0,
+            modified_time: doc.modified_time.clone(),
+            drive_md5: None,
+            local_sha256: "a".repeat(64),
+            local_md5: "b".repeat(32),
+            exported: true,
+            // The format of the copy — known.
+            exported_mime: Some("application/vnd.oasis.opendocument.text".into()),
+            // The configured format — unknown, the field did not exist yet.
+            export_requested_mime: None,
+            downloaded_at: None,
+        };
+
+        assert_eq!(
+            verdict_for_export(
+                &doc,
+                Some(&previous),
+                Some("application/vnd.oasis.opendocument.text")
+            ),
+            Verdict::Unchanged,
+            "an older state must not trigger a re-export"
         );
     }
 
@@ -1137,6 +1437,10 @@ mod tests {
                     drive_md5: None,
                     mime_type: "text/plain".into(),
                     export_mime: None,
+                    export_requested_mime: None,
+                    export_path_mime: None,
+                    export_actual_mime: None,
+                    previous_local_sha256: None,
                     local_conflict: false,
                 },
                 "a".repeat(64),
@@ -1163,6 +1467,10 @@ mod tests {
             drive_md5: Some("m1".into()),
             mime_type: "text/plain".into(),
             export_mime: None,
+            export_requested_mime: None,
+            export_path_mime: None,
+            export_actual_mime: None,
+            previous_local_sha256: None,
             local_conflict: false,
         };
         let mut state = StateStore::default();
