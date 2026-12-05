@@ -6,6 +6,6 @@
 # Contoh isi minimal:
 #   1.0.0
 #
-version=1.0.6
-released_at=2026-12-03
-notes=Perbaikan: versi terpasang akurat, sign-in Google memberi pesan jelas saat client secret belum diisi
+version=1.0.7
+released_at=2026-12-06
+notes=Dokumen yang ditolak Drive diekspor dalam format cadangan; nama file mengikuti format sebenarnya; upgrade tidak lagi mengunduh ulang semua dokumen

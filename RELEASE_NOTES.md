@@ -73,7 +73,7 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
-## Unreleased
+## 1.0.7
 
 ### Changed
 
