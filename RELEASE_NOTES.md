@@ -73,6 +73,27 @@ distribution before starting the application.
 - A file that disappears from Drive is never deleted locally; the local copy is kept and
   the run is recorded in the history.
 
+## 1.0.8
+
+### Fixed
+
+- **A backup no longer fails with "Google authentication expired" when it runs
+  longer than an hour.** The access token was refreshed only before the run
+  started; a full backup of a large Drive takes one to two hours, so the token
+  expired halfway through and every remaining file failed. The token is now
+  refreshed when Drive rejects it, and the very same request is repeated with
+  the new token. The refreshed token is stored, so the next run starts with a
+  valid one.
+- **A run whose first listing fails no longer looks like a completely new
+  Drive.** When the root folder could not be read, the run continued with an
+  empty root, which changed every relative path — every existing file then
+  looked like a new file. Such a run is now stopped instead, and the state is
+  left untouched.
+- **A file whose metadata cannot be read is no longer dropped from the
+  state.** One unreadable file used to be enough to remove it from the state
+  file, so the next run downloaded it again. The state entry is now kept until
+  the file really is gone from Drive.
+
 ## 1.0.7
 
 ### Changed
