@@ -7,5 +7,5 @@
 #   1.0.0
 #
 version=1.0.8
-released_at=2026-12-06
-notes=Dokumen yang ditolak Drive diekspor dalam format cadangan; nama file mengikuti format sebenarnya; upgrade tidak lagi mengunduh ulang semua dokumen
+released_at=2026-12-25
+notes=Backup lama tidak lagi gagal dengan authentication expired; token disegarkan di tengah run; state tidak terhapus saat listing tidak lengkap
