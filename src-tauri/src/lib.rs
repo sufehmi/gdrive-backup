@@ -338,6 +338,63 @@ async fn sign_out(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Build a Drive client whose access token is refreshed while the run lasts.
+///
+/// `ensure_fresh_token` runs once, before the run starts. An access token,
+/// however, lives for roughly an hour, and a full backup of a large Drive takes
+/// longer than that. The callback installed here is invoked by the client when
+/// Drive answers 401 mid-run: it refreshes the token, persists the new set, and
+/// hands the new access token back so the very same request is retried.
+///
+/// The OAuth refresh POST stays here (and in `auth.rs`); `gdrive-core` only ever
+/// sends GET requests to the Drive API, which its read-only guard enforces.
+fn drive_client_with_refresh(
+    http: &reqwest::Client,
+    config: &Config,
+    access_token: String,
+) -> DriveClient {
+    let client_id = config.google.client_id.clone();
+    let refresh_http = http.clone();
+    let refresher: gdrive_core::drive::TokenRefresher = Arc::new(move || {
+        let http = refresh_http.clone();
+        let client_id = client_id.clone();
+        Box::pin(async move {
+            // Keychain access blocks, and the head-less CLI runs on a
+            // single-threaded runtime — keep it off the worker threads.
+            let (refresh, secret) = tokio::task::spawn_blocking(|| {
+                // Re-read the stored tokens: another run may have refreshed in
+                // the meantime, and that set is the one to build on.
+                let json = secrets::load_tokens()
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "no stored Google session — sign in again".to_string())?;
+                let tokens: TokenSet = serde_json::from_str(&json)
+                    .map_err(|e| format!("stored session is unreadable: {e}"))?;
+                let refresh = tokens
+                    .refresh_token
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| "no refresh token in the stored session".to_string())?;
+                let secret = secrets::load_client_secret().map_err(|e| e.to_string())?;
+                Ok::<(String, Option<String>), String>((refresh, secret))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            let fresh = auth::refresh_token(&http, &client_id, secret.as_deref(), &refresh)
+                .await
+                .map_err(|e| format!("cannot refresh the Google token: {e}"))?;
+            // `refresh_token` already enforces the drive.readonly scope policy
+            // and keeps the refresh token, so the stored set stays usable.
+            let json = serde_json::to_string(&fresh).map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || secrets::store_tokens(&json))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok(fresh.access_token)
+        })
+    });
+    DriveClient::new(http.clone(), access_token).with_token_refresher(refresher)
+}
+
 /// Refresh the access token when it is about to expire.
 async fn ensure_fresh_token(http: &reqwest::Client, config: &Config) -> Result<TokenSet, String> {
     let json = secrets::load_tokens()
@@ -407,7 +464,7 @@ pub async fn run_backup(app: AppHandle) -> Result<HistoryEntry, String> {
     config.validate().map_err(|e| e.to_string())?;
 
     let tokens = ensure_fresh_token(&http, &config).await?;
-    let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
+    let drive = drive_client_with_refresh(&http, &config, tokens.access_token.clone());
 
     let state_path = StateStore::default_path();
     let mut store = StateStore::load(&state_path).map_err(|e| e.to_string())?;
@@ -732,7 +789,7 @@ pub fn run_headless() -> i32 {
                 return 3;
             }
         };
-        let drive = DriveClient::new(http.clone(), tokens.access_token.clone());
+        let drive = drive_client_with_refresh(&http, &config, tokens.access_token.clone());
         let state_path = StateStore::default_path();
         let mut store = match StateStore::load(&state_path) {
             Ok(s) => s,

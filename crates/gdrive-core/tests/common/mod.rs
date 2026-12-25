@@ -150,6 +150,11 @@ pub struct Captured {
     pub method: String,
     pub path: String,
     pub query: String,
+    /// The `Authorization` header of the request.
+    ///
+    /// Recorded so a test can prove that a request Drive rejected with 401 was
+    /// really repeated with a *fresh* token, and not merely retried.
+    pub authorization: String,
 }
 
 /// The mock Drive server.
@@ -157,6 +162,16 @@ pub struct MockDrive {
     pub port: u16,
     pub requests: Arc<Mutex<Vec<Captured>>>,
     items: Arc<Mutex<Vec<MockItem>>>,
+    /// Token → how many requests it is still good for.
+    ///
+    /// When the counter runs out the mock answers 401, which is what Google does
+    /// once an access token has lived for about an hour.
+    expiring: Arc<Mutex<HashMap<String, usize>>>,
+    /// Drive id → status to answer for a plain metadata `files.get`.
+    ///
+    /// The item stays in the *listing*, so only resolving that one item breaks —
+    /// the way a single unreadable shortcut or a failed root lookup behaves.
+    metadata_failures: Arc<Mutex<HashMap<String, u16>>>,
 }
 
 impl MockDrive {
@@ -166,15 +181,22 @@ impl MockDrive {
         let port = listener.local_addr().expect("addr").port();
         let requests: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
         let store: Arc<Mutex<Vec<MockItem>>> = Arc::new(Mutex::new(items));
+        let expiring: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let metadata_failures: Arc<Mutex<HashMap<String, u16>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let sink = requests.clone();
         let items = store.clone();
+        let expiring_map = expiring.clone();
+        let metadata_map = metadata_failures.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let sink = sink.clone();
                 let items = items.clone();
-                thread::spawn(move || handle(stream, &sink, &items, port));
+                let expiring = expiring_map.clone();
+                let metadata = metadata_map.clone();
+                thread::spawn(move || handle(stream, &sink, &items, port, &expiring, &metadata));
             }
         });
 
@@ -182,6 +204,8 @@ impl MockDrive {
             port,
             requests,
             items: store,
+            expiring,
+            metadata_failures,
         }
     }
 
@@ -223,6 +247,46 @@ impl MockDrive {
     pub fn captured(&self) -> Vec<Captured> {
         self.requests.lock().unwrap().clone()
     }
+
+    /// Let `token` serve `remaining` more requests, then answer 401 for it.
+    pub fn expire_token_after(&self, token: &str, remaining: usize) {
+        self.expiring
+            .lock()
+            .unwrap()
+            .insert(token.to_string(), remaining);
+    }
+
+    /// Make the plain metadata read of `id` fail with `status`.
+    pub fn fail_metadata(&self, id: &str, status: u16) {
+        self.metadata_failures
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), status);
+    }
+
+    /// Let the metadata read of `id` succeed again.
+    pub fn clear_metadata_failure(&self, id: &str) {
+        self.metadata_failures.lock().unwrap().remove(id);
+    }
+
+    /// Forget the requests seen so far.
+    pub fn clear_captured(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+
+    /// The media and export requests seen so far.
+    ///
+    /// An incremental run that downloads nothing must produce none of these.
+    pub fn content_requests(&self) -> Vec<Captured> {
+        self.captured()
+            .into_iter()
+            .filter(|r| {
+                r.query.contains("alt=media")
+                    || r.path.ends_with("/export")
+                    || r.path.contains("/export-content/")
+            })
+            .collect()
+    }
 }
 
 fn handle(
@@ -230,6 +294,8 @@ fn handle(
     sink: &Arc<Mutex<Vec<Captured>>>,
     items: &Arc<Mutex<Vec<MockItem>>>,
     port: u16,
+    expiring: &Arc<Mutex<HashMap<String, usize>>>,
+    metadata_failures: &Arc<Mutex<HashMap<String, u16>>>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
     let mut request_line = String::new();
@@ -273,6 +339,7 @@ fn handle(
         method: method.clone(),
         path: path.clone(),
         query: query.clone(),
+        authorization: headers.get("authorization").cloned().unwrap_or_default(),
     });
 
     // The mock is read-only: anything that is not a GET is refused.
@@ -285,6 +352,29 @@ fn handle(
             b"the mock Drive only accepts GET requests",
         );
         return;
+    }
+
+    // An access token that ran out: Google answers 401 until a fresh one is
+    // presented. The request is already in the log above, so the retry shows up too.
+    if let Some(token) = headers
+        .get("authorization")
+        .and_then(|h| h.strip_prefix("Bearer "))
+    {
+        let mut expiring = expiring.lock().unwrap();
+        if let Some(remaining) = expiring.get_mut(token) {
+            if *remaining == 0 {
+                respond_json(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({"error": {"code": 401,
+                        "errors": [{"reason": "authError"}],
+                        "message": "Invalid Credentials"}}),
+                );
+                return;
+            }
+            *remaining -= 1;
+        }
     }
 
     let items = items.lock().unwrap().clone();
@@ -359,6 +449,19 @@ fn handle(
             .unwrap_or(rest)
             .trim_end_matches('/')
             .to_string();
+        let plain_metadata =
+            !is_export && !decoded.contains("fields=exportLinks") && !decoded.contains("alt=media");
+        if plain_metadata {
+            if let Some(status) = metadata_failures.lock().unwrap().get(id.as_str()).copied() {
+                respond_json(
+                    &mut stream,
+                    status,
+                    reason_phrase(status),
+                    &serde_json::json!({"error": {"code": status, "message": "metadata unavailable"}}),
+                );
+                return;
+            }
+        }
         let item = items.iter().find(|i| i.id == id);
 
         match item {
@@ -493,6 +596,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",

@@ -159,7 +159,7 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
         )
     })?;
 
-    let entries = list_source(drive, config).await?;
+    let (entries, unresolved_ids) = list_source(drive, config).await?;
 
     let options = DiffOptions {
         exclude_globs: config.backup.effective_excludes(),
@@ -171,7 +171,14 @@ pub async fn run_pass(request: RunRequest<'_>) -> Result<RunReport, String> {
         export_drawings_mime: config.backup.export_drawings_mime.clone(),
     };
 
-    let plan = diff::build_plan(&entries, state, &options, &destination_dir);
+    let mut plan = diff::build_plan(&entries, state, &options, &destination_dir);
+    // An item the listing *saw* but whose entry could not be built (say a
+    // shortcut whose target metadata could not be fetched) is still on Drive.
+    // Dropping its state entry would mark it "gone" and make the next run
+    // download it again — a single failed metadata read must not look like a
+    // deletion, so those ids are excluded from the purge.
+    plan.gone_from_drive
+        .retain(|id| !unresolved_ids.contains(id));
     report.files_unchanged = plan.unchanged.len();
     // Items whose local copy already had the right content are recorded in the
     // state right away, so they are never downloaded again.
@@ -502,28 +509,50 @@ async fn download_one(
 }
 
 /// Enumerate the configured source on Drive and turn it into relative paths.
-async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteEntry>, String> {
+///
+/// Returns the entries plus the ids of items that were *listed* but could not be
+/// resolved (a shortcut whose target metadata read failed). The second list is
+/// what keeps an incomplete enumeration from purging state: those items are
+/// known to exist on Drive, only their content could not be planned this time.
+async fn list_source(
+    drive: &DriveClient,
+    config: &Config,
+) -> Result<(Vec<RemoteEntry>, Vec<String>), String> {
     let include_shared = config.backup.include_shared_with_me;
     let follow_shortcuts = config.backup.follow_shortcuts;
 
     match config.backup.source_mode {
         SourceMode::MyDrive => {
-            let root_id = drive.root_folder_id().await.unwrap_or_default();
+            // A failed root lookup must not be papered over with an empty id:
+            // the relative paths of *every* item would change, which reads as
+            // "everything is new" and re-downloads the whole Drive. Aborting the
+            // run keeps the state and the local copies untouched.
+            let root_id = drive
+                .root_folder_id()
+                .await
+                .map_err(|e| format!("cannot resolve the root folder of My Drive: {e}"))?;
             let files = drive
                 .list_my_drive()
                 .await
                 .map_err(|e| format!("cannot list My Drive: {e}"))?;
             let mut entries = Vec::new();
+            let mut unresolved = Vec::new();
             for (file, rel) in entries_from_flat_listing(&files, &root_id, include_shared) {
-                if let Some(entry) = build_entry(drive, &file, rel, follow_shortcuts).await {
-                    entries.push(entry);
+                match build_entry(drive, &file, rel, follow_shortcuts).await {
+                    Ok(Some(entry)) => entries.push(entry),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("cannot resolve {}: {e}", file.id);
+                        unresolved.push(file.id);
+                    }
                 }
             }
-            Ok(entries)
+            Ok((entries, unresolved))
         }
         SourceMode::Folder => {
             let folder_id = config.backup.source_folder_id.trim();
             let mut entries = Vec::new();
+            let mut unresolved = Vec::new();
             // Iterative walk so no recursive async boxing is needed.
             let mut pending: Vec<(String, String)> = vec![(folder_id.to_string(), String::new())];
             let mut visited: usize = 0;
@@ -550,14 +579,19 @@ async fn list_source(drive: &DriveClient, config: &Config) -> Result<Vec<RemoteE
                     };
                     if child.is_folder() {
                         pending.push((child.id.clone(), rel));
-                    } else if let Some(entry) =
-                        build_entry(drive, &child, rel, follow_shortcuts).await
-                    {
-                        entries.push(entry);
+                    } else {
+                        match build_entry(drive, &child, rel, follow_shortcuts).await {
+                            Ok(Some(entry)) => entries.push(entry),
+                            Ok(None) => {}
+                            Err(e) => {
+                                log::warn!("cannot resolve {}: {e}", child.id);
+                                unresolved.push(child.id);
+                            }
+                        }
                     }
                 }
             }
-            Ok(entries)
+            Ok((entries, unresolved))
         }
     }
 }
@@ -638,14 +672,18 @@ fn entries_from_flat_listing(
 /// holds the *content of the target* while keeping the shortcut's own name and
 /// path. The target's metadata is fetched with a read-only `files.get`, so the
 /// change detection and the checksum verification stay correct.
+///
+/// `Ok(None)` means "deliberately not backed up" (a folder, a trashed item, a
+/// shortcut the user chose not to follow). `Err` means the item exists on Drive
+/// but could not be resolved — the caller must not treat that as a deletion.
 async fn build_entry(
     drive: &DriveClient,
     file: &DriveFile,
     rel_path: String,
     follow_shortcuts: bool,
-) -> Option<RemoteEntry> {
+) -> Result<Option<RemoteEntry>, String> {
     if file.trashed || file.is_folder() {
-        return None;
+        return Ok(None);
     }
     let name = rel_path
         .rsplit('/')
@@ -655,20 +693,20 @@ async fn build_entry(
 
     if file.is_shortcut() {
         if !follow_shortcuts {
-            return None;
+            return Ok(None);
         }
-        let target_id = file.shortcut_target_id()?;
-        let target = match drive.get_metadata(target_id).await {
-            Ok(target) => target,
-            Err(e) => {
-                log::warn!("cannot resolve the shortcut {target_id}: {e}");
-                return None;
-            }
-        };
+        let target_id = file
+            .shortcut_target_id()
+            .ok_or_else(|| "shortcut without a target id".to_string())?;
+        // A failed metadata read is *not* proof that the item disappeared.
+        let target = drive
+            .get_metadata(target_id)
+            .await
+            .map_err(|e| format!("cannot resolve the shortcut target {target_id}: {e}"))?;
         if target.trashed {
-            return None;
+            return Ok(None);
         }
-        return Some(RemoteEntry {
+        return Ok(Some(RemoteEntry {
             drive_file_id: file.id.clone(),
             source_id: target.id.clone(),
             name,
@@ -678,10 +716,10 @@ async fn build_entry(
             drive_md5: target.md5_checksum.clone(),
             is_workspace_doc: target.is_google_native(),
             mime_type: target.mime_type.clone(),
-        });
+        }));
     }
 
-    Some(RemoteEntry {
+    Ok(Some(RemoteEntry {
         drive_file_id: file.id.clone(),
         source_id: file.id.clone(),
         name,
@@ -691,7 +729,7 @@ async fn build_entry(
         drive_md5: file.md5_checksum.clone(),
         is_workspace_doc: file.is_google_native(),
         mime_type: file.mime_type.clone(),
-    })
+    }))
 }
 
 fn describe_drive_error(error: &DriveError, rel_path: &str) -> String {
@@ -826,7 +864,7 @@ mod tests {
         let client = DriveClient::new(reqwest::Client::new(), "test-token");
         let mut kept = Vec::new();
         for (file, rel) in entries {
-            if let Some(entry) = build_entry(&client, &file, rel, false).await {
+            if let Ok(Some(entry)) = build_entry(&client, &file, rel, false).await {
                 kept.push(entry.rel_path);
             }
         }

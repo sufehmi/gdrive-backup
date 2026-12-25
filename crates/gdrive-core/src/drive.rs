@@ -15,7 +15,10 @@
 //!   so a half-downloaded file is never mistaken for a finished backup.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use md5::Digest as _;
 use serde::Deserialize;
@@ -23,6 +26,17 @@ use thiserror::Error;
 
 use crate::auth::now_unix;
 use crate::drive_endpoints;
+
+/// The future a [`TokenRefresher`] returns.
+pub type TokenFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+
+/// Produces a fresh access token after Drive rejected the one in use.
+///
+/// The callback is supplied by the caller (the GUI or the head-less CLI), which
+/// owns the OAuth refresh token and the client secret. Keeping it outside this
+/// module is deliberate: refreshing is a `POST` to Google's *authentication*
+/// endpoint, while this client only ever sends `GET` requests to the Drive API.
+pub type TokenRefresher = Arc<dyn Fn() -> TokenFuture + Send + Sync>;
 
 /// Fields requested for every listed item.
 ///
@@ -197,7 +211,15 @@ struct ListPage {
 #[derive(Clone)]
 pub struct DriveClient {
     http: reqwest::Client,
-    token: String,
+    /// The access token, shared by every clone of the client.
+    ///
+    /// All workers of a run share one token, so a token refreshed by one of
+    /// them is immediately used by the others as well.
+    token: Arc<RwLock<String>>,
+    /// Called when Drive answers `401` — the token expired in the middle of a run.
+    refresher: Option<TokenRefresher>,
+    /// Serialises refreshes so parallel workers do not each start their own.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Base URL of the metadata API (override in tests).
     api_base: String,
     /// Base URL of the `about` endpoint (override in tests).
@@ -209,7 +231,9 @@ impl DriveClient {
     pub fn new(http: reqwest::Client, token: impl Into<String>) -> Self {
         Self {
             http,
-            token: token.into(),
+            token: Arc::new(RwLock::new(token.into())),
+            refresher: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             api_base: drive_endpoints::FILES.to_string(),
             about_base: drive_endpoints::ABOUT.to_string(),
             max_attempts: 5,
@@ -230,8 +254,82 @@ impl DriveClient {
         self
     }
 
-    fn authorized(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        builder.bearer_auth(&self.token)
+    /// Install the callback that refreshes the access token after a `401`.
+    ///
+    /// An access token lives for about an hour, while a full backup of a large
+    /// Drive runs much longer. Without this the token that was valid when the
+    /// run started expires halfway through and every remaining item fails with
+    /// "authentication expired" — even though the session is still valid.
+    pub fn with_token_refresher(mut self, refresher: TokenRefresher) -> Self {
+        self.refresher = Some(refresher);
+        self
+    }
+
+    /// The access token currently in use.
+    fn current_token(&self) -> String {
+        match self.token.read() {
+            Ok(token) => token.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Publish a refreshed token to every clone of the client.
+    fn set_token(&self, token: &str) {
+        match self.token.write() {
+            Ok(mut guard) => *guard = token.to_string(),
+            Err(poisoned) => *poisoned.into_inner() = token.to_string(),
+        }
+    }
+
+    /// Refresh the token after Drive rejected it with `401`.
+    ///
+    /// Returns `true` when a usable token is in place and the request should be
+    /// repeated. `false` hands the `401` back to the caller, which reports the
+    /// usual "sign in again" error.
+    async fn refresh_after_unauthorized(&self, stale_token: &str) -> bool {
+        let Some(refresher) = self.refresher.clone() else {
+            return false;
+        };
+        let _guard = self.refresh_lock.lock().await;
+        // Another worker may have refreshed the token while this one waited for
+        // the lock: then there is nothing left to do.
+        if self.current_token() != stale_token {
+            return true;
+        }
+        match refresher().await {
+            Ok(token) if !token.is_empty() => {
+                self.set_token(&token);
+                log::info!("the access token expired during the run and was refreshed");
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                log::warn!("cannot refresh the access token: {e}");
+                false
+            }
+        }
+    }
+
+    /// Send an authorized `GET`, refreshing the token once when Drive answers 401.
+    ///
+    /// `build` constructs the request for a given token so that the very same
+    /// request — including its `Range` header — can be repeated after a refresh.
+    async fn send_authorized<F>(&self, build: F) -> Result<reqwest::Response, DriveError>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let mut refreshed = false;
+        loop {
+            let token = self.current_token();
+            let response = build(&token).send().await.map_err(DriveError::Network)?;
+            if response.status() != reqwest::StatusCode::UNAUTHORIZED || refreshed {
+                return Ok(response);
+            }
+            refreshed = true;
+            if !self.refresh_after_unauthorized(&token).await {
+                return Ok(response);
+            }
+        }
     }
 
     /// List items matching a Drive query, following pagination until exhausted.
@@ -253,10 +351,8 @@ impl DriveClient {
             }
 
             let resp = self
-                .authorized(self.http.get(&url))
-                .send()
-                .await
-                .map_err(DriveError::Network)?;
+                .send_authorized(|token| self.http.get(&url).bearer_auth(token))
+                .await?;
             let status = resp.status();
             let body = resp.text().await.map_err(DriveError::Network)?;
             if !status.is_success() {
@@ -293,10 +389,8 @@ impl DriveClient {
             crate::auth::urlencode(ITEM_FIELDS)
         );
         let resp = self
-            .authorized(self.http.get(&url))
-            .send()
-            .await
-            .map_err(DriveError::Network)?;
+            .send_authorized(|token| self.http.get(&url).bearer_auth(token))
+            .await?;
         let status = resp.status();
         let body = resp.text().await.map_err(DriveError::Network)?;
         if !status.is_success() {
@@ -318,10 +412,12 @@ impl DriveClient {
     /// Return the authenticated user's email (read-only `about.get`).
     pub async fn current_user_email(&self) -> Result<String, DriveError> {
         let resp = self
-            .authorized(self.http.get(format!("{}?fields=user", self.about_base)))
-            .send()
-            .await
-            .map_err(DriveError::Network)?;
+            .send_authorized(|token| {
+                self.http
+                    .get(format!("{}?fields=user", self.about_base))
+                    .bearer_auth(token)
+            })
+            .await?;
         let status = resp.status();
         let body = resp.text().await.map_err(DriveError::Network)?;
         if !status.is_success() {
@@ -513,10 +609,8 @@ impl DriveClient {
             self.api_base, file_id
         );
         let resp = self
-            .authorized(self.http.get(&url))
-            .send()
-            .await
-            .map_err(DriveError::Network)?;
+            .send_authorized(|token| self.http.get(&url).bearer_auth(token))
+            .await?;
         let status = resp.status();
         let body = resp.text().await.map_err(DriveError::Network)?;
         if !status.is_success() {
@@ -559,14 +653,18 @@ impl DriveClient {
                 Err(_) => 0,
             };
 
-            let mut request = self.authorized(self.http.get(url));
-            if offset > 0 {
-                request = request.header("Range", format!("bytes={offset}-"));
-            }
-
-            let response = match request.send().await {
+            let response = match self
+                .send_authorized(|token| {
+                    let mut request = self.http.get(url).bearer_auth(token);
+                    if offset > 0 {
+                        request = request.header("Range", format!("bytes={offset}-"));
+                    }
+                    request
+                })
+                .await
+            {
                 Ok(r) => r,
-                Err(e) => {
+                Err(DriveError::Network(e)) => {
                     attempts += 1;
                     if attempts >= self.max_attempts {
                         return Err(DriveError::Network(e));
@@ -574,6 +672,7 @@ impl DriveClient {
                     backoff(attempts).await;
                     continue;
                 }
+                Err(e) => return Err(e),
             };
 
             let status = response.status();
