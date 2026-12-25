@@ -152,7 +152,10 @@ jobs:
 
   helper-macos:
     name: auto-update helper (macOS)
-    runs-on: macos-latest
+    # macos-15-intel: pool ARM64 membatalkan job publik > 15 menit. Test
+    # helper hanya butuh detik, tapi pool Intel lebih andal dan perilaku
+    # `sh`/`uname` yang dites tidak bergantung arsitektur.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: POSIX sh syntax check
@@ -163,9 +166,28 @@ jobs:
           out="$(sh scripts/auto-update.sh --check --current-version 0.0.1 || true)"
           echo "$out"
           echo "$out" | grep -q '^status=update_available'
-          # The macOS asset name must match what the release workflow publishes.
+          # The asset name must follow the runner's real architecture.
+          case "$(uname -m)" in
+            x86_64) real_arch=x86_64 ;;
+            arm64|aarch64) real_arch=aarch64 ;;
+            *) echo "arch tidak dikenal: $(uname -m)" >&2; exit 1 ;;
+          esac
+          echo "$out" | grep -q "gdrive-backup-macos-${real_arch}.tar.gz"
+          echo "MACOS_SELFTEST_OK ($real_arch)"
+      - name: Apple Silicon asset name, checked without an ARM64 runner
+        run: |
+          set -e
+          # This job runs on Intel because the ARM64 pool cancels jobs that
+          # queue too long. A mocked `uname` keeps the arm64 asset-name
+          # mapping covered even when no Apple Silicon runner is available.
+          tmp="$(mktemp -d)"
+          printf '#!/bin/sh\ncase "$1" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n  *) echo arm64 ;;\nesac\n' > "$tmp/uname"
+          chmod +x "$tmp/uname"
+          out="$(PATH="$tmp:$PATH" sh scripts/auto-update.sh --check --current-version 0.0.1 || true)"
+          echo "$out"
           echo "$out" | grep -q 'gdrive-backup-macos-aarch64.tar.gz'
-          echo "MACOS_SELFTEST_OK"
+          rm -rf "$tmp"
+          echo "ARM64_ASSET_NAME_OK"
       - name: Restart path uses a portable detach (no setsid on macOS)
         run: |
           set -e
@@ -271,7 +293,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bundle: deb
-          - os: macos-latest
+          # Cross-compile di runner Intel — alasan sama dengan release.yml:
+          # pool macOS ARM64 membatalkan job publik > 15 menit.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             bundle: app
           - os: windows-latest

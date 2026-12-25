@@ -35,8 +35,12 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bundle: deb
+          # Cross-compile dari runner Intel: pool macOS ARM64 membatalkan
+          # job publik yang melewati ~15 menit, sedangkan build Tauri
+          # butuh 15-25 menit. Runner Intel tidak terkena batas itu dan
+          # Xcode-nya bisa membangun binary arm64 secara native.
           - name: macos-aarch64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             bundle: app
           - name: macos-x86_64
